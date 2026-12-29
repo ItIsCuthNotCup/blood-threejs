@@ -48,7 +48,10 @@ case "${1:-}" in
     case "$out" in /*) ;; *) out="$PWD/$out" ;; esac
     cp "$root"/*.blood "$tmp"
     cd "$tmp"
-    export BLOOD_TOOLCHAIN=local BLOOD_OFFLINE=1 BLOOD_CPU="${BLOOD_CPU:-generic}"
+    export BLOOD_TOOLCHAIN=local BLOOD_OFFLINE=1
+    if [ "$(uname -m)" = "x86_64" ]; then
+      export BLOOD_CPU="${BLOOD_CPU:-generic}"
+    fi
     "$blood" check >&2
     "$blood" test >&2
     "$blood" build bthree.main --release -o "$tmp/bthree" >&2
@@ -61,7 +64,10 @@ case "${1:-}" in
     out="$root/dist/bthree"
     cp "$root"/*.blood "$tmp"
     cd "$tmp"
-    export BLOOD_TOOLCHAIN=local BLOOD_OFFLINE=1 BLOOD_CPU="${BLOOD_CPU:-generic}"
+    export BLOOD_TOOLCHAIN=local BLOOD_OFFLINE=1
+    if [ "$(uname -m)" = "x86_64" ]; then
+      export BLOOD_CPU="${BLOOD_CPU:-generic}"
+    fi
     "$blood" check >&2
     "$blood" test >&2
     "$blood" build bthree.main --release -o "$tmp/bthree" >&2
