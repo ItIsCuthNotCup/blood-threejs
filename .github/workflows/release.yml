@@ -142,7 +142,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
-          gh release create "$TAG" dist/* --title "Blood ThreeJS $TAG" --generate-notes
+          gh release create "$TAG" dist/* --repo "${{ github.repository }}" --title "Blood ThreeJS $TAG" --generate-notes
 
   build-macos-arm64:
     needs: [publish]
@@ -180,6 +180,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
-          gh release download "$TAG" -p SHA256SUMS.txt -D release
+          gh release download "$TAG" --repo "${{ github.repository }}" -p SHA256SUMS.txt -D release
           (cd release && shasum -a 256 bthree-macos-arm64.tar.gz >> SHA256SUMS.txt)
-          gh release upload "$TAG" release/bthree-macos-arm64.tar.gz release/SHA256SUMS.txt --clobber
+          gh release upload "$TAG" --repo "${{ github.repository }}" release/bthree-macos-arm64.tar.gz release/SHA256SUMS.txt --clobber
