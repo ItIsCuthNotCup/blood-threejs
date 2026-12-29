@@ -1,6 +1,6 @@
 """Independent Python verification suite for Blood ThreeJS (`bthree`).
 
-    python3 tests/bthree_test.py [path_of_bthree] [optional_path_of_bthree.wasm]
+    python3 tests/verify.py [path_of_bthree] [optional_path_of_bthree.wasm]
 
 Uses Python stdlib only (struct, zlib, json, base64, xml.etree). Verifies:
   1. Valid PNG encoding (signature, IHDR, per-chunk CRC32, zlib inflate, Sub unfilter)
@@ -9,8 +9,7 @@ Uses Python stdlib only (struct, zlib, json, base64, xml.etree). Verifies:
   3. Valid SVG XML vector output, Wavefront OBJ export, and glTF 2.0 JSON + base64 buffer
   4. Analytical 3D raycast accuracy on custom JSON scene against independent Python math
   5. Multi-frame turntable rendering (`frames`) and malformed-input resilience
-  6. `bloodbag new <tmp> sample3d 3d` template build & test (when blood compiler is present)
-  7. Zero-import WebAssembly (`bthree.wasm`) parity via Node.js (when wasm path + node exist)
+  6. Zero-import WebAssembly (`bthree.wasm`) parity via Node.js (when wasm path + node exist)
 """
 import base64
 import json

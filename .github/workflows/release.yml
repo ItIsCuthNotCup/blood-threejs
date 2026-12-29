@@ -16,7 +16,7 @@ permissions:
   attestations: write
 
 jobs:
-  build-linux:
+  build-linux-x64:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -49,11 +49,105 @@ jobs:
           rm -rf release/stage
       - uses: actions/upload-artifact@v4
         with:
-          name: linux-assets
+          name: linux-x64-assets
           path: release/*
 
-  build-macos:
+  build-linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install clang-18 and lld-18
+        run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends clang-18 lld-18
+      - name: Install SHA-256-verified Blood v0.0.25
+        run: |
+          set -eu
+          V=0.0.25
+          SHA=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249
+          tmp=$(mktemp -d)
+          curl -fsSL -o "$tmp/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$V/blood-$V-linux-arm64.tar.gz"
+          echo "$SHA  $tmp/blood.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.blood/toolchains/v$V"
+          tar -xzf "$tmp/blood.tar.gz" -C "$HOME/.blood/toolchains/v$V"
+          ln -sfn "toolchains/v$V" "$HOME/.blood/default"
+      - name: Build Linux arm64
+        run: |
+          mkdir -p release/stage
+          bash scripts/build.sh --to release/stage/bthree
+          python3 tests/verify.py release/stage/bthree
+          tar -czf release/bthree-linux-arm64.tar.gz -C release/stage bthree
+          rm -rf release/stage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-arm64-assets
+          path: release/*
+
+  build-windows-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install SHA-256-verified Blood v0.0.25
+        shell: pwsh
+        run: |
+          $file = "$env:RUNNER_TEMP\blood.zip"
+          Invoke-WebRequest "https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-windows-x86_64.zip" -OutFile $file
+          if ((Get-FileHash $file -Algorithm SHA256).Hash -ne "5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914") { throw "wrong SHA-256" }
+          Expand-Archive $file "$env:LOCALAPPDATA\Programs\Blood" -Force
+      - name: Build Windows x86_64
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release\stage | Out-Null
+          $blood = (Get-ChildItem "$env:LOCALAPPDATA\Programs\Blood" -Recurse -Filter blood.exe | Select-Object -First 1).FullName
+          $env:BLOOD_TOOLCHAIN = "local"
+          $env:BLOOD_OFFLINE = "1"
+          $env:BLOOD_CPU = "generic"
+          & $blood check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $blood test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $blood build bthree.main --release -o release\stage\bthree.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/verify.py release\stage\bthree.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive -Path release\stage\bthree.exe -DestinationPath release\bthree-windows-x86_64.zip -Force
+          Remove-Item -Recurse -Force release\stage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-assets
+          path: release/*
+
+  publish:
+    needs: [build-linux-x64, build-linux-arm64, build-windows-x64]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: sha256sum bthree-linux-x86_64.tar.gz bthree-linux-arm64.tar.gz bthree-windows-x86_64.zip bthree.wasm blood-threejs-studio.html > SHA256SUMS.txt
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          gh release create "$TAG" dist/* --title "Blood ThreeJS $TAG" --generate-notes
+
+  build-macos-arm64:
+    needs: [publish]
     runs-on: macos-latest
+    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
         with:
@@ -77,29 +171,15 @@ jobs:
           python3 tests/verify.py release/stage/bthree
           tar -czf release/bthree-macos-arm64.tar.gz -C release/stage bthree
           rm -rf release/stage
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos-assets
-          path: release/*
-
-  publish:
-    needs: [build-linux, build-macos]
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-      - name: Generate SHA256SUMS.txt
-        working-directory: dist
-        run: sha256sum bthree-linux-x86_64.tar.gz bthree-macos-arm64.tar.gz bthree.wasm blood-threejs-studio.html > SHA256SUMS.txt
-      - name: Attest build provenance
+      - name: Attest macOS build provenance
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: dist/*
-      - name: Publish GitHub Release
+          subject-path: release/bthree-macos-arm64.tar.gz
+      - name: Attach macOS arm64 asset and update SHA256SUMS.txt
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
-          gh release create "$TAG" dist/* --title "Blood ThreeJS $TAG" --generate-notes
+          gh release download "$TAG" -p SHA256SUMS.txt -D release
+          (cd release && shasum -a 256 bthree-macos-arm64.tar.gz >> SHA256SUMS.txt)
+          gh release upload "$TAG" release/bthree-macos-arm64.tar.gz release/SHA256SUMS.txt --clobber
