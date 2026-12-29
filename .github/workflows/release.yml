@@ -1,0 +1,105 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install clang-18, lld-18, and wasm-ld
+        run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends clang-18 lld-18 lld
+      - name: Install SHA-256-verified Blood v0.0.25
+        run: |
+          set -eu
+          V=0.0.25
+          SHA=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+          tmp=$(mktemp -d)
+          curl -fsSL -o "$tmp/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$V/blood-$V-linux-x86_64.tar.gz"
+          echo "$SHA  $tmp/blood.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.blood/toolchains/v$V"
+          tar -xzf "$tmp/blood.tar.gz" -C "$HOME/.blood/toolchains/v$V"
+          ln -sfn "toolchains/v$V" "$HOME/.blood/default"
+      - name: Build Linux x86_64, WASM, and standalone Studio HTML
+        run: |
+          mkdir -p release/stage
+          bash scripts/build.sh --to release/stage/bthree
+          bash scripts/build.sh --wasm release/bthree.wasm
+          bash scripts/build.sh --viewer release/blood-threejs-studio.html
+          python3 tests/verify.py release/stage/bthree release/bthree.wasm
+          tar -czf release/bthree-linux-x86_64.tar.gz -C release/stage bthree
+          rm -rf release/stage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-assets
+          path: release/*
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install SHA-256-verified Blood v0.0.25
+        run: |
+          set -eu
+          V=0.0.25
+          SHA=d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
+          tmp=$(mktemp -d)
+          curl -fsSL -o "$tmp/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$V/blood-$V-macos-arm64.tar.gz"
+          echo "$SHA  $tmp/blood.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$HOME/.blood/toolchains/v$V"
+          tar -xzf "$tmp/blood.tar.gz" -C "$HOME/.blood/toolchains/v$V"
+          ln -sfn "toolchains/v$V" "$HOME/.blood/default"
+      - name: Build macOS arm64
+        run: |
+          export MACOSX_DEPLOYMENT_TARGET=$(sw_vers -productVersion)
+          mkdir -p release/stage
+          bash scripts/build.sh --to release/stage/bthree
+          python3 tests/verify.py release/stage/bthree
+          tar -czf release/bthree-macos-arm64.tar.gz -C release/stage bthree
+          rm -rf release/stage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-assets
+          path: release/*
+
+  publish:
+    needs: [build-linux, build-macos]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: sha256sum bthree-linux-x86_64.tar.gz bthree-macos-arm64.tar.gz bthree.wasm blood-threejs-studio.html > SHA256SUMS.txt
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          gh release create "$TAG" dist/* --title "Blood ThreeJS $TAG" --generate-notes

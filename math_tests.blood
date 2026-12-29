@@ -1,0 +1,124 @@
+namespace bthree
+
+fn near(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+fn near_v3(a: Vec3, b: Vec3, eps: f64) -> bool {
+    near(a.x, b.x, eps) && near(a.y, b.y, eps) && near(a.z, b.z, eps)
+}
+
+test "Vec3 arithmetic, cross product, normalize and reflect" {
+    let x = Vec3.unit_x()
+    let y = Vec3.unit_y()
+    let z = x.cross(y)
+    assert near_v3(z, Vec3.unit_z(), 1.0e-9)
+    assert near(x.dot(y), 0.0, 1.0e-9)
+
+    let v = Vec3.new(3.0, 4.0, 0.0)
+    assert near(v.length(), 5.0, 1.0e-9)
+    assert near_v3(v.normalize(), Vec3.new(0.6, 0.8, 0.0), 1.0e-9)
+
+    let inc = Vec3.new(1.0, -1.0, 0.0).normalize()
+    let refl = inc.reflect(Vec3.unit_y())
+    assert near_v3(refl, Vec3.new(1.0, 1.0, 0.0).normalize(), 1.0e-9)
+}
+
+test "Mat4 compose, decompose, multiply and invert" {
+    let pos = Vec3.new(3.5, -2.0, 7.25)
+    let rot = Quat.from_euler(Euler.new(0.4, -0.7, 0.25))
+    let scl = Vec3.new(2.0, 0.5, 3.0)
+    let m = Mat4.compose(pos, rot, scl)
+    let inv = m.invert()
+    let id = m.mul(inv)
+    for r in 0u64..4 {
+        for c in 0u64..4 {
+            let want = if r == c { 1.0 } else { 0.0 }
+            assert near(id.e[c * 4 + r], want, 1.0e-9)
+        }
+    }
+
+    let (dp, dq, ds) = m.decompose()
+    assert near_v3(dp, pos, 1.0e-8)
+    assert near_v3(ds, scl, 1.0e-8)
+    let test_v = Vec3.new(1.0, 2.0, -0.5)
+    assert near_v3(test_v.apply_quat(dq), test_v.apply_quat(rot), 1.0e-8)
+
+    // Non-uniform scale normal matrix preserves orthogonality with transformed tangents
+    let tangent = Vec3.new(1.0, 1.0, 0.0).normalize()
+    let normal = Vec3.new(-1.0, 1.0, 0.0).normalize()
+    let nm = Mat3.normal_matrix(m)
+    let t_world = tangent.transform_direction(m)
+    let n_world = normal.apply_mat3(nm).normalize()
+    assert near(t_world.dot(n_world), 0.0, 1.0e-8)
+}
+
+test "Quaternion and all 6 Euler rotation orders roundtrip" {
+    let orders: [EulerOrder; 6] = [.XYZ, .YXZ, .ZXY, .ZYX, .YZX, .XZY]
+    let p = Vec3.new(1.2, -0.8, 2.5)
+    for ord in orders {
+        let e = Euler.with_order(0.35, -0.55, 0.42, ord)
+        let q = Quat.from_euler(e)
+        let e2 = Euler.from_quat(q, ord)
+        let q2 = Quat.from_euler(e2)
+        assert near_v3(p.apply_quat(q), p.apply_quat(q2), 1.0e-8)
+    }
+
+    let qa = Quat.identity()
+    let qb = Quat.from_axis_angle(Vec3.unit_y(), HALF_PI)
+    let qm = Quat.slerp(qa, qb, 0.5)
+    let v = Vec3.unit_x().apply_quat(qm)
+    let s2 = std.f64.sqrt(0.5)
+    assert near_v3(v, Vec3.new(s2, 0.0, 0.0 - s2), 1.0e-8)
+}
+
+test "Color sRGB/linear conversion, hex and named parsing" {
+    let c = Color.from_hex(0xe11d48)
+    assert c.to_hex() == 0xe11d48u64
+
+    let p1 = Color.parse("#e11d48") ?? Color.black()
+    assert p1.to_hex() == 0xe11d48u64
+
+    let p2 = Color.parse("#f0a") ?? Color.black()
+    assert p2.to_hex() == 0xff00aau64
+
+    let p3 = Color.parse("gold") ?? Color.black()
+    assert p3.to_hex() == 0xd4af37u64
+
+    let hsl = Color.from_hsl(0.0, 1.0, 0.5)
+    assert hsl.to_hex() == 0xff0000u64
+}
+
+test "Perspective projection, Frustum culling and Ray intersections" {
+    let cam = Camera.perspective(60.0, 1.5, 0.5, 50.0)
+    cam.position = Vec3.new(0.0, 0.0, 5.0)
+    cam.target = Vec3.zero()
+    let fr = cam.frustum()
+    assert fr.contains_point(Vec3.zero())
+    assert !fr.contains_point(Vec3.new(0.0, 0.0, 10.0))
+    assert fr.intersects_sphere(Sphere.new(Vec3.zero(), 1.0))
+    assert !fr.intersects_sphere(Sphere.new(Vec3.new(100.0, 0.0, 0.0), 1.0))
+
+    // Ray vs Sphere, Box, Plane, Triangle
+    let ray = Ray.new(Vec3.new(0.0, 0.0, 5.0), Vec3.new(0.0, 0.0, -1.0))
+    if ray.intersect_sphere(Sphere.new(Vec3.zero(), 1.0)) is .Some(t) {
+        assert near(t, 4.0, 1.0e-9)
+    } else {
+        assert false
+    }
+    let bx = Box3 { min: Vec3.splat(-1.0), max: Vec3.splat(1.0) }
+    if ray.intersect_box(bx) is .Some(t) {
+        assert near(t, 4.0, 1.0e-9)
+    } else {
+        assert false
+    }
+    let tri_hit = ray.intersect_triangle(Vec3.new(-1.0, -1.0, 0.0), Vec3.new(1.0, -1.0, 0.0), Vec3.new(0.0, 1.0, 0.0), true)
+    if tri_hit is .Some((t, u, v)) {
+        assert near(t, 5.0, 1.0e-9) && u > 0.0 && v > 0.0 && u + v < 1.0
+    } else {
+        assert false
+    }
+    // Backface culled when wound CW
+    let back_miss = ray.intersect_triangle(Vec3.new(-1.0, -1.0, 0.0), Vec3.new(0.0, 1.0, 0.0), Vec3.new(1.0, -1.0, 0.0), true)
+    assert back_miss.is_none()
+}

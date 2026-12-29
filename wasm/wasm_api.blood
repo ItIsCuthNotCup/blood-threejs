@@ -1,0 +1,159 @@
+/// Zero-import WebAssembly FFI entry points for Blood ThreeJS (`bthree.wasm`).
+namespace bthree
+
+priv fn demo_name_by_id(id: u32) -> str {
+    match id {
+        0u32 => "torusknot"
+        1u32 => "cornell"
+        2u32 => "solar"
+        3u32 => "materials"
+        4u32 => "primitives"
+        _ => "blood"
+    }
+}
+
+priv fn apply_wasm_view(mut ls: LoadedScene, width: u32, height: u32, yaw_deg: f64, pitch_deg: f64, zoom: f64, flags: u32) {
+    let w = if width < 16u32 { 16u64 } else { width.to_u64() }
+    let h = if height < 16u32 { 16u64 } else { height.to_u64() }
+    ls.config.width = w
+    ls.config.height = h
+    ls.camera.aspect = w.to_f64() / h.to_f64()
+    ls.config.shadows = (flags & 1u32) != 0u32
+    ls.config.wireframe_override = (flags & 2u32) != 0u32
+    let tm_bits = (flags >> 2u32) & 3u32
+    ls.config.tone_mapping = match tm_bits {
+        1u32 => .Reinhard
+        2u32 => .Linear
+        3u32 => .None
+        _ => .ACESFilmic
+    }
+    ls.config.ssaa = if (flags & 16u32) != 0u32 { 2u64 } else { 1u64 }
+    if (flags & 32u32) != 0u32 {
+        // Interactive fast shadow map resolution (256x256)
+        for i in 0u64..ls.scene.lights.len() {
+            if ls.scene.lights[i].cast_shadow && ls.scene.lights[i].shadow_res > 256 {
+                ls.scene.lights[i].shadow_res = 256
+            }
+        }
+    }
+    if std.f64.abs(yaw_deg) > 1.0e-6 || std.f64.abs(pitch_deg) > 1.0e-6 || std.f64.abs(zoom - 1.0) > 1.0e-6 {
+        let oc = OrbitControls.from_camera(ls.camera)
+        oc.orbit(yaw_deg * DEG2RAD, pitch_deg * DEG2RAD)
+        if zoom > 0.05 { oc.zoom(1.0 / zoom) }
+        oc.apply_to(mut ls.camera)
+    }
+}
+
+priv fn copy_bytes_to_slice(src: [u8], mut dst: [u8]) -> u32 {
+    let n = if src.len() < dst.len() { src.len() } else { dst.len() }
+    for i in 0u64..n {
+        dst[i] = src[i]
+    }
+    n.to_u32()
+}
+
+/// Renders a built-in demo directly into the caller's RGBA8 pixel buffer in WASM linear memory.
+/// Returns triangles drawn.
+@export("bthree_render_demo")
+pub fn bthree_render_demo(
+    demo_id: u32,
+    width: u32,
+    height: u32,
+    time_sec: f64,
+    yaw_deg: f64,
+    pitch_deg: f64,
+    zoom: f64,
+    flags: u32,
+    mut out_rgba: [u8],
+) -> u32 {
+    let w = if width < 16u32 { 16u64 } else { width.to_u64() }
+    let h = if height < 16u32 { 16u64 } else { height.to_u64() }
+    if out_rgba.len() < w * h * 4 { return 0u32 }
+    let aspect = w.to_f64() / h.to_f64()
+    let ls = build_demo(demo_name_by_id(demo_id), aspect, time_sec) catch { _ => return 0u32 }
+    apply_wasm_view(mut ls, width, height, yaw_deg, pitch_deg, zoom, flags)
+    provide { std.tasks.PoolTasks } {
+        let fb = render_scene(ls.scene, ls.camera, ls.config)
+        let _ = copy_bytes_to_slice(fb.rgba.view_of(), mut out_rgba)
+        fb.stats.triangles_drawn.to_u32()
+    }
+}
+
+/// Parses a Three.js JSON scene from WASM memory and renders it into `out_rgba`.
+/// Returns triangles drawn (>= 0) or -1 on invalid JSON.
+@export("bthree_render_json")
+pub fn bthree_render_json(
+    json_bytes: [u8],
+    width: u32,
+    height: u32,
+    yaw_deg: f64,
+    pitch_deg: f64,
+    zoom: f64,
+    flags: u32,
+    mut out_rgba: [u8],
+) -> i32 {
+    let w = if width < 16u32 { 16u64 } else { width.to_u64() }
+    let h = if height < 16u32 { 16u64 } else { height.to_u64() }
+    if out_rgba.len() < w * h * 4 { return -2i32 }
+    let text = std.text.from_utf8_slice(json_bytes) catch { _ => return -1i32 }
+    let ls = parse_scene_json(text) catch { _ => return -1i32 }
+    apply_wasm_view(mut ls, width, height, yaw_deg, pitch_deg, zoom, flags)
+    provide { std.tasks.PoolTasks } {
+        let fb = render_scene(ls.scene, ls.camera, ls.config)
+        let _ = copy_bytes_to_slice(fb.rgba.view_of(), mut out_rgba)
+        fb.stats.triangles_drawn.to_i32()
+    }
+}
+
+/// Performs 3D Möller-Trumbore raycasting from NDC click coordinates on a demo scene.
+/// Writes JSON result into `out_json` and returns bytes written.
+@export("bthree_raycast_demo")
+pub fn bthree_raycast_demo(
+    demo_id: u32,
+    aspect: f64,
+    time_sec: f64,
+    yaw_deg: f64,
+    pitch_deg: f64,
+    zoom: f64,
+    ndc_x: f64,
+    ndc_y: f64,
+    mut out_json: [u8],
+) -> u32 {
+    let asp = if aspect <= 0.1 { 4.0 / 3.0 } else { aspect }
+    let ls = build_demo(demo_name_by_id(demo_id), asp, time_sec) catch { _ => return 0u32 }
+    let oc = OrbitControls.from_camera(ls.camera)
+    oc.orbit(yaw_deg * DEG2RAD, pitch_deg * DEG2RAD)
+    if zoom > 0.05 { oc.zoom(1.0 / zoom) }
+    oc.apply_to(mut ls.camera)
+    let hits = raycast_camera(ls.scene, ls.camera, ndc_x, ndc_y)
+    let b = std.bytes.Bytes.new()
+    if hits.len() == 0 {
+        b.push_str("{\"hit\":false}")
+    } else {
+        let h = hits[0]
+        b.push_str("{\"hit\":true,\"object\":\"${h.object_name}\",\"id\":${h.object_id},\"distance\":${h.distance},\"face\":${h.face_index},\"point\":[${h.point.x},${h.point.y},${h.point.z}],\"normal\":[${h.normal.x},${h.normal.y},${h.normal.z}],\"totalHits\":${hits.len()}}")
+    }
+    copy_bytes_to_slice(b.view_of(), mut out_json)
+}
+
+/// Writes JSON scene statistics for a demo into `out_json`.
+@export("bthree_inspect_demo")
+pub fn bthree_inspect_demo(demo_id: u32, time_sec: f64, mut out_json: [u8]) -> u32 {
+    let ls = build_demo(demo_name_by_id(demo_id), 4.0 / 3.0, time_sec) catch { _ => return 0u32 }
+    let st = ls.scene.stats()
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"title\":\"${ls.title}\",\"nodes\":${st.nodes},\"meshes\":${st.meshes},\"lights\":${st.lights},\"geometries\":${st.geometries},\"materials\":${st.materials},\"textures\":${st.textures},\"vertices\":${st.vertices},\"triangles\":${st.triangles}}")
+    copy_bytes_to_slice(b.view_of(), mut out_json)
+}
+
+/// Exports a demo scene to glTF 2.0 JSON into `out_buf`. Returns total glTF length; writes if it fits.
+@export("bthree_export_gltf_demo")
+pub fn bthree_export_gltf_demo(demo_id: u32, time_sec: f64, mut out_buf: [u8]) -> u32 {
+    let ls = build_demo(demo_name_by_id(demo_id), 4.0 / 3.0, time_sec) catch { _ => return 0u32 }
+    let gltf = export_gltf(ls.scene)
+    let raw = std.bytes.of_str(gltf)
+    if raw.len() <= out_buf.len() {
+        let _ = copy_bytes_to_slice(raw.view_of(), mut out_buf)
+    }
+    raw.len().to_u32()
+}

@@ -1,0 +1,233 @@
+namespace bthree
+
+test "all 13 procedural geometries have valid topology, unit normals and bounds" {
+    let gs = Vec.new<BufferGeometry>()
+    gs.push(box_geometry(2.0, 2.0, 2.0, 2, 2, 2))
+    gs.push(sphere_geometry(1.0, 16, 12))
+    gs.push(plane_geometry(4.0, 4.0, 2, 2))
+    gs.push(cylinder_geometry(0.5, 0.8, 2.0, 16, 2, false))
+    gs.push(cone_geometry(0.8, 1.5, 16, 1, false))
+    gs.push(torus_geometry(1.0, 0.3, 12, 24, TAU))
+    gs.push(torus_knot_geometry(1.0, 0.25, 48, 10, 2, 3))
+    gs.push(tetrahedron_geometry(1.0, 0))
+    gs.push(octahedron_geometry(1.0, 1))
+    gs.push(icosahedron_geometry(1.0, 0))
+    gs.push(dodecahedron_geometry(1.0, 0))
+    gs.push(circle_geometry(1.0, 16))
+    gs.push(ring_geometry(0.5, 1.0, 16))
+
+    for g in gs {
+        assert g.vertex_count() >= 3
+        assert g.triangle_count() >= 1
+        assert g.normals.len() == g.positions.len()
+        assert g.uvs.len() == g.positions.len()
+        assert !g.bounding_box.is_empty()
+        assert g.bounding_sphere.radius > 0.1
+        for idx in g.indices {
+            assert idx < g.positions.len()
+        }
+        for n in g.normals {
+            assert std.f64.abs(n.length() - 1.0) < 1.0e-5
+        }
+    }
+    // Spot-check exact Platonic face counts (detail=0)
+    assert tetrahedron_geometry(1.0, 0).triangle_count() == 4
+    assert octahedron_geometry(1.0, 0).triangle_count() == 8
+    assert icosahedron_geometry(1.0, 0).triangle_count() == 20
+    assert dodecahedron_geometry(1.0, 0).triangle_count() == 36
+}
+
+test "OBJ parse/export roundtrip and ASCII/binary STL parsing" {
+    let cube = box_geometry(1.0, 1.0, 1.0, 1, 1, 1)
+    let obj_txt = export_obj(cube, "unit_cube")
+    let parsed = parse_obj(obj_txt)
+    assert parsed.triangle_count() == 12
+    assert std.f64.abs(parsed.bounding_box.size().x - 1.0) < 1.0e-5
+
+    // Quad OBJ with negative indices
+    let quad_obj = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf -4 -3 -2 -1\n"
+    let qg = parse_obj(quad_obj)
+    assert qg.triangle_count() == 2
+
+    // ASCII STL
+    let ascii_stl = "solid tri\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid tri\n"
+    let sg = parse_stl(std.bytes.of_str(ascii_stl).view_of())
+    assert sg.triangle_count() == 1
+
+    // Binary STL (1 triangle = 84 + 50 = 134 bytes)
+    let bstl = std.bytes.Bytes.new()
+    for _ in 0u64..80 { bstl.push_byte(0u8) }
+    bstl.push_u32_le(1u32)
+    // normal (0,0,1) + 3 verts + attr
+    bstl.push_u32_le(0.0f32.to_bits()); bstl.push_u32_le(0.0f32.to_bits()); bstl.push_u32_le(1.0f32.to_bits())
+    bstl.push_u32_le(0.0f32.to_bits()); bstl.push_u32_le(0.0f32.to_bits()); bstl.push_u32_le(0.0f32.to_bits())
+    bstl.push_u32_le(2.0f32.to_bits()); bstl.push_u32_le(0.0f32.to_bits()); bstl.push_u32_le(0.0f32.to_bits())
+    bstl.push_u32_le(0.0f32.to_bits()); bstl.push_u32_le(2.0f32.to_bits()); bstl.push_u32_le(0.0f32.to_bits())
+    bstl.push_u16_le(0u16)
+    let bsg = parse_stl(bstl.view_of())
+    assert bsg.triangle_count() == 1 && std.f64.abs(bsg.bounding_box.max.x - 2.0) < 1.0e-5
+}
+
+test "scene graph parent-child transforms and Raycaster picking" {
+    let s = Scene.new()
+    let gid = s.add_geometry(box_geometry(1.0, 1.0, 1.0, 1, 1, 1))
+    let mid = s.add_material(Material.basic(Color.from_hex(0xff0000)))
+    let grp = s.add_group("pivot")
+    s.nodes[grp].position = Vec3.new(2.0, 0.0, 0.0)
+    s.nodes[grp].rotation = Euler.new(0.0, HALF_PI, 0.0)
+    let child = s.add_mesh("child_box", gid, mid)
+    s.nodes[child].position = Vec3.new(0.0, 0.0, 3.0)
+    s.set_parent(child, grp)
+    s.update_matrix_world()
+
+    // Local (0,0,3) rotated +90 deg around Y -> (+3,0,0), plus parent (2,0,0) = (5,0,0)
+    let wp = Vec3.zero().apply_mat4(s.nodes[child].matrix_world)
+    assert std.f64.abs(wp.x - 5.0) < 1.0e-6 && std.f64.abs(wp.y) < 1.0e-6 && std.f64.abs(wp.z) < 1.0e-6
+
+    let ray = Ray.new(Vec3.new(5.0, 0.0, 5.0), Vec3.new(0.0, 0.0, -1.0))
+    let hits = raycast_scene(s, ray)
+    assert hits.len() == 1 && hits[0].object_name == "child_box"
+    assert std.f64.abs(hits[0].distance - 4.5) < 1.0e-6
+
+    // Hiding parent hides child from raycaster
+    s.nodes[grp].visible = false
+    assert raycast_scene(s, ray).len() == 0
+}
+
+test "Z-buffer occlusion, transparency blending, shadows, and near-plane clipping" {
+    provide { std.tasks.Tasks.Deterministic } {
+        // 1. Z-buffer: near red plane occludes far blue plane
+        let s = Scene.new()
+        s.background = .Solid(Color.black())
+        let gp = s.add_geometry(plane_geometry(4.0, 4.0, 1, 1))
+        let m_red = s.add_material(Material.basic(Color.from_hex(0xff0000)))
+        let m_blue = s.add_material(Material.basic(Color.from_hex(0x0000ff)))
+        let far_o = s.add_mesh("far", gp, m_blue)
+        s.nodes[far_o].position = Vec3.new(0.0, 0.0, -2.0)
+        let near_o = s.add_mesh("near", gp, m_red)
+        s.nodes[near_o].position = Vec3.new(0.0, 0.0, 0.0)
+        s.update_matrix_world()
+
+        let cam = Camera.perspective(50.0, 1.0, 0.1, 20.0)
+        cam.position = Vec3.new(0.0, 0.0, 4.0)
+        cam.target = Vec3.zero()
+        let cfg = RenderConfig.default_with(32, 32)
+        cfg.tone_mapping = .None
+        cfg.shadows = false
+        let fb = render_scene(s, cam, cfg)
+        let c_idx = (16 * 32 + 16) * 4
+        assert fb.rgba[c_idx] > 230u8 && fb.rgba[c_idx + 2] < 20u8
+
+        // 2. Transparency: 50% red over opaque blue gives purple (both R and B > 80)
+        s.materials[m_red].opacity = 0.5
+        s.materials[m_red].transparent = true
+        let fb_t = render_scene(s, cam, cfg)
+        assert fb_t.rgba[c_idx] > 120u8 && fb_t.rgba[c_idx + 2] > 120u8
+
+        // 3. Near-plane clipping: quad straddling camera near plane renders without crashing
+        let s_clip = Scene.new()
+        let gc = s_clip.add_geometry(plane_geometry(8.0, 8.0, 1, 1))
+        let mc = s_clip.add_material(Material.basic(Color.from_hex(0x22c55e)))
+        let oc = s_clip.add_mesh("straddle", gc, mc)
+        s_clip.nodes[oc].rotation = Euler.new(0.0 - HALF_PI, 0.0, 0.0)
+        s_clip.nodes[oc].position = Vec3.new(0.0, -0.5, 2.5)
+        s_clip.update_matrix_world()
+        let fb_c = render_scene(s_clip, cam, cfg)
+        assert fb_c.stats.triangles_drawn >= 1
+    }
+}
+
+test "shadow map darkens occluded floor pixels" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let s = Scene.new()
+        s.background = .Solid(Color.black())
+        let g_fl = plane_geometry(10.0, 10.0, 1, 1)
+        g_fl.rotate_x(0.0 - HALF_PI)
+        let gid_fl = s.add_geometry(move g_fl)
+        let gid_blk = s.add_geometry(box_geometry(2.0, 0.4, 2.0, 1, 1, 1))
+        let m_w = s.add_material(Material.lambert(Color.white()))
+
+        let fl = s.add_mesh("floor", gid_fl, m_w)
+        s.nodes[fl].cast_shadow = false
+        let blk = s.add_mesh("blocker", gid_blk, m_w)
+        s.nodes[blk].position = Vec3.new(0.0, 2.0, 0.0)
+
+        s.add_light(Light.ambient(Color.white(), 0.1))
+        let dl = Light.directional(Color.white(), 1.5, Vec3.new(0.0, 8.0, 0.01), Vec3.zero())
+        dl.cast_shadow = true
+        dl.shadow_size = 5.0
+        dl.shadow_res = 128
+        s.add_light(dl)
+        s.update_matrix_world()
+
+        let cam = Camera.perspective(50.0, 1.0, 0.1, 40.0)
+        cam.position = Vec3.new(0.0, 1.6, 5.5)
+        cam.target = Vec3.new(0.0, 0.0, 0.0)
+        let cfg = RenderConfig.default_with(32, 32)
+        cfg.shadows = true
+        let with_sh = render_scene(s, cam, cfg)
+        cfg.shadows = false
+        let no_sh = render_scene(s, cam, cfg)
+
+        // Center pixel looks at the floor directly under the overhead blocker
+        let idx = (16 * 32 + 16) * 4
+        assert with_sh.rgba[idx].to_u64() + 40 < no_sh.rgba[idx].to_u64()
+    }
+}
+
+test "JSON scene loader and PNG/PPM/SVG/glTF outputs" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let json = "{\"title\":\"T\",\"renderer\":{\"width\":32,\"height\":24,\"shadows\":false},\"background\":\"#101820\",\"objects\":[{\"name\":\"b\",\"geometry\":{\"type\":\"box\"},\"material\":{\"type\":\"standard\",\"color\":\"crimson\"}}]}"
+        let ls = parse_scene_json(json)?
+        assert ls.title == "T" && ls.scene.nodes.len() == 1
+        let fb = render_scene(ls.scene, ls.camera, ls.config)
+        let png = encode_png(fb.width, fb.height, fb.rgba.view_of())
+        assert png[0] == 137u8 && png[1] == 'P' && png[2] == 'N' && png[3] == 'G'
+        let ppm = encode_ppm(fb.width, fb.height, fb.rgba.view_of())
+        assert ppm[0] == 'P' && ppm[1] == '6'
+        let svg = render_svg(ls.scene, ls.camera, 32, 24, .ACESFilmic, 1.0)
+        assert svg.starts_with("<svg ") && svg.contains("<polygon")
+        let gltf = export_gltf(ls.scene)
+        assert gltf.contains("\"version\":\"2.0\"") && gltf.contains("data:application/octet-stream;base64,")
+
+        // Invalid JSON fails cleanly with SceneError
+        let bad_ok = try {
+            let _ = parse_scene_json("{ broken json")?
+            false
+        } catch {
+            SceneError { .. } => true
+        }
+        assert bad_ok
+    }
+}
+
+test "procedural textures sample cleanly across wrap and filter modes" {
+    let ts = Vec.new<Texture>()
+    ts.push(checker_texture(16, 4, Color.white(), Color.black()))
+    ts.push(grid_texture(16, 4, Color.black(), Color.white()))
+    ts.push(gradient_texture(16, Color.from_hex(0xff0000), Color.from_hex(0x0000ff)))
+    ts.push(brick_texture(16, Color.from_hex(0xb45309), Color.from_hex(0xcbd5e1)))
+    ts.push(marble_texture(16, Color.from_hex(0x1d4ed8), Color.from_hex(0x22c55e)))
+    ts.push(wood_texture(16, Color.from_hex(0xe7c98f), Color.from_hex(0xb68a52)))
+    ts.push(uv_test_texture(16))
+    for t in ts {
+        assert t.width == 16 && t.height == 16 && t.linear_rgba.len() == 16 * 16 * 4
+        let (c, a) = t.sample(0.25, 0.75)
+        assert a > 0.99 && c.r >= 0.0 && c.g >= 0.0 && c.b >= 0.0
+    }
+}
+
+test "showcase demos build and render cleanly" {
+    provide { std.tasks.Tasks.Deterministic } {
+        assert demo_names().len() == 6
+        let fast_demos: [str; 3] = ["cornell", "primitives", "blood"]
+        for d in fast_demos {
+            let dls = build_demo(d, 4.0 / 3.0, 0.5)?
+            dls.config.width = 24
+            dls.config.height = 18
+            dls.config.shadows = false
+            let dfb = render_scene(dls.scene, dls.camera, dls.config)
+            assert dfb.rgba.len() == 24 * 18 * 4 && dfb.stats.triangles_drawn > 0
+        }
+    }
+}

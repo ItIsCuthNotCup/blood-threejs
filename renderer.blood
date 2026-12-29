@@ -1,0 +1,1220 @@
+/// Multi-threaded Three.js PBR software rasterizer, shadow mapper, SVGRenderer, and ANSI terminal renderer.
+namespace bthree
+
+@derive(Copy, Eq)
+pub enum ToneMapping {
+    None
+    Linear
+    Reinhard
+    ACESFilmic
+}
+
+@derive(Copy)
+pub struct RenderConfig {
+    pub width: u64
+    pub height: u64
+    pub ssaa: u64
+    pub shadows: bool
+    pub tone_mapping: ToneMapping
+    pub exposure: f64
+    pub wireframe_override: bool
+}
+
+pub fn RenderConfig.default_with(width: u64, height: u64) -> RenderConfig {
+    RenderConfig {
+        width: if width < 16 { 16u64 } else { width }
+        height: if height < 16 { 16u64 } else { height }
+        ssaa: 1
+        shadows: true
+        tone_mapping: .ACESFilmic
+        exposure: 1.0
+        wireframe_override: false
+    }
+}
+
+@derive(Copy)
+pub struct RenderStats {
+    pub width: u64
+    pub height: u64
+    pub triangles_submitted: u64
+    pub triangles_culled: u64
+    pub triangles_drawn: u64
+    pub shadow_triangles: u64
+    pub lines_drawn: u64
+    pub points_drawn: u64
+}
+
+pub struct Framebuffer {
+    pub width: u64
+    pub height: u64
+    pub rgba: Vec<u8>
+    pub stats: RenderStats
+}
+
+// ---------------------------------------------------------------------------
+// Internal Clip-Space & Screen-Space Primitives
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+struct ClipVert {
+    clip: Vec4
+    world_pos: Vec3
+    world_normal: Vec3
+    uv: Vec2
+    color: Color
+}
+
+priv fn lerp_clip_vert(a: ClipVert, b: ClipVert, t: f64) -> ClipVert {
+    ClipVert {
+        clip: a.clip.lerp(b.clip, t)
+        world_pos: a.world_pos.lerp(b.world_pos, t)
+        world_normal: a.world_normal.lerp(b.world_normal, t)
+        uv: a.uv.lerp(b.uv, t)
+        color: a.color.lerp(b.color, t)
+    }
+}
+
+/// Clips polygon against plane `d(v) >= 0` where `plane_id`: 0 = near (z+w>=0), 1 = far (w-z>=0).
+priv fn clip_poly_plane(poly: [ClipVert], plane_id: u64) -> Vec<ClipVert> {
+    let out = Vec.new<ClipVert>()
+    let n = poly.len()
+    if n == 0 { return out }
+    let prev = poly[n - 1]
+    let prev_d = if plane_id == 0 { prev.clip.z + prev.clip.w } else { prev.clip.w - prev.clip.z }
+    for i in 0u64..n {
+        let cur = poly[i]
+        let cur_d = if plane_id == 0 { cur.clip.z + cur.clip.w } else { cur.clip.w - cur.clip.z }
+        let prev_in = prev_d >= 0.0
+        let cur_in = cur_d >= 0.0
+        if cur_in != prev_in {
+            let denom = prev_d - cur_d
+            let t = if std.f64.abs(denom) > 1.0e-12 { clamp01(prev_d / denom) } else { 0.5 }
+            out.push(lerp_clip_vert(prev, cur, t))
+        }
+        if cur_in {
+            out.push(cur)
+        }
+        prev = cur
+        prev_d = cur_d
+    }
+    out
+}
+
+@derive(Copy)
+struct ScreenTri {
+    x0: f64, y0: f64, z0: f64, iw0: f64
+    x1: f64, y1: f64, z1: f64, iw1: f64
+    x2: f64, y2: f64, z2: f64, iw2: f64
+    inv_area: f64
+    min_x: u64, max_x: u64, min_y: u64, max_y: u64
+    wp0: Vec3, wp1: Vec3, wp2: Vec3
+    wn0: Vec3, wn1: Vec3, wn2: Vec3
+    uv0: Vec2, uv1: Vec2, uv2: Vec2
+    c0: Color, c1: Color, c2: Color
+    flat_normal: Vec3
+    mat_id: u64
+    receive_shadow: bool
+    backfacing: bool
+    depth_key: f64
+}
+
+@derive(Copy)
+struct ScreenLine {
+    x0: f64, y0: f64, z0: f64
+    x1: f64, y1: f64, z1: f64
+    c0: Color, c1: Color
+    depth_test: bool
+}
+
+@derive(Copy)
+struct ScreenPoint {
+    x: f64, y: f64, z: f64
+    color: Color
+    size: f64
+    depth_test: bool
+}
+
+struct ShadowMap {
+    enabled: bool
+    res: u64
+    light_idx: u64
+    light_vp: Mat4
+    bias: f64
+    normal_bias: f64
+    depth: Vec<f64>
+}
+
+priv fn empty_shadow_map() -> ShadowMap {
+    ShadowMap {
+        enabled: false
+        res: 0
+        light_idx: 0
+        light_vp: Mat4.identity()
+        bias: 0.002
+        normal_bias: 0.04
+        depth: Vec.new<f64>()
+    }
+}
+
+priv fn build_shadow_map(s: Scene) -> (ShadowMap, u64) {
+    let found_idx: Option<u64> = .None
+    for i in 0u64..s.lights.len() {
+        if (s.lights[i].kind is .Directional) && s.lights[i].cast_shadow {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(li) = found_idx else { return (empty_shadow_map(), 0u64) }
+    let light = s.lights[li]
+    let res = if light.shadow_res < 64 { 256u64 } else if light.shadow_res > 2048 { 2048u64 } else { light.shadow_res }
+    let dir = light.target.sub(light.position).normalize()
+    let up = if std.f64.abs(dir.y) > 0.98 { Vec3.unit_z() } else { Vec3.unit_y() }
+    let view = Mat4.look_at_view(light.position, light.target, up)
+    let sz = light.shadow_size
+    let proj = Mat4.make_orthographic(0.0 - sz, sz, sz, 0.0 - sz, light.shadow_near, light.shadow_far)
+    let lvp = proj.mul(view)
+
+    let depth = Vec.filled<f64>(res * res, 1.0)
+    let shadow_tris: u64 = 0
+    let rf = res.to_f64()
+
+    for nid in 0u64..s.nodes.len() {
+        let obj = s.nodes[nid]
+        if !(obj.kind is .Mesh) || !obj.cast_shadow || !s.is_effectively_visible(nid) { continue }
+        let .Some(gid) = obj.geometry else { continue }
+        if gid >= s.geometries.len() { continue }
+        let g = s.geometries[gid]
+        let mvp = lvp.mul(obj.matrix_world)
+        let nverts = g.positions.len()
+        let projected = Vec.with_capacity<Vec3>(nverts)
+        for p in g.positions {
+            let cp = mvp.mul_vec4(Vec4.from_vec3(p, 1.0))
+            let iw = if std.f64.abs(cp.w) > EPS { 1.0 / cp.w } else { 1.0 }
+            projected.push(Vec3.new((cp.x * iw * 0.5 + 0.5) * rf, (0.5 - cp.y * iw * 0.5) * rf, cp.z * iw * 0.5 + 0.5))
+        }
+        let tri_count = g.triangle_count()
+        let indexed = g.indices.len() > 0
+        for t in 0u64..tri_count {
+            let i0 = if indexed { g.indices[t * 3] } else { t * 3 }
+            let i1 = if indexed { g.indices[t * 3 + 1] } else { t * 3 + 1 }
+            let i2 = if indexed { g.indices[t * 3 + 2] } else { t * 3 + 2 }
+            let a = projected[i0]
+            let b = projected[i1]
+            let c = projected[i2]
+            let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+            if std.f64.abs(area) < 1.0e-6 { continue }
+            let min_xf = std.f64.min(a.x, std.f64.min(b.x, c.x))
+            let max_xf = std.f64.max(a.x, std.f64.max(b.x, c.x))
+            let min_yf = std.f64.min(a.y, std.f64.min(b.y, c.y))
+            let max_yf = std.f64.max(a.y, std.f64.max(b.y, c.y))
+            if max_xf < 0.0 || min_xf >= rf || max_yf < 0.0 || min_yf >= rf { continue }
+            let x0 = clamp_f64(min_xf.floor(), 0.0, rf - 1.0).to_u64()
+            let x1 = clamp_f64(max_xf.ceil(), 0.0, rf - 1.0).to_u64()
+            let y0 = clamp_f64(min_yf.floor(), 0.0, rf - 1.0).to_u64()
+            let y1 = clamp_f64(max_yf.ceil(), 0.0, rf - 1.0).to_u64()
+            let inv_a = 1.0 / area
+            shadow_tris += 1
+            for py in y0..y1 + 1 {
+                let fy = py.to_f64() + 0.5
+                let row = py * res
+                for px in x0..x1 + 1 {
+                    let fx = px.to_f64() + 0.5
+                    let w0 = ((c.x - b.x) * (fy - b.y) - (c.y - b.y) * (fx - b.x)) * inv_a
+                    if w0 < 0.0 { continue }
+                    let w1 = ((a.x - c.x) * (fy - c.y) - (a.y - c.y) * (fx - c.x)) * inv_a
+                    if w1 < 0.0 { continue }
+                    let w2 = 1.0 - w0 - w1
+                    if w2 < 0.0 { continue }
+                    let z = w0 * a.z + w1 * b.z + w2 * c.z
+                    if z >= 0.0 && z < depth[row + px] {
+                        depth[row + px] = z
+                    }
+                }
+            }
+        }
+    }
+
+    let texel_world = (2.0 * sz) / rf
+    let normal_bias = texel_world * 1.9
+    (ShadowMap { enabled: true, res, light_idx: li, light_vp: lvp, bias: light.shadow_bias, normal_bias, depth: move depth }, shadow_tris)
+}
+
+/// Samples shadow visibility in [0, 1] using 3x3 PCF soft shadow filtering with normal-offset bias.
+priv fn sample_shadow(sm: ShadowMap, world_pos: Vec3, world_normal: Vec3, ndl: f64) -> f64 {
+    if !sm.enabled || sm.res == 0 { return 1.0 }
+    let slope = clamp01(1.0 - ndl)
+    let p_off = world_pos.add(world_normal.scale(sm.normal_bias * (0.65 + 1.15 * slope)))
+    let cp = sm.light_vp.mul_vec4(Vec4.from_vec3(p_off, 1.0))
+    let iw = if std.f64.abs(cp.w) > EPS { 1.0 / cp.w } else { 1.0 }
+    let u = cp.x * iw * 0.5 + 0.5
+    let v = 0.5 - cp.y * iw * 0.5
+    let z = cp.z * iw * 0.5 + 0.5
+    if u <= 0.002 || u >= 0.998 || v <= 0.002 || v >= 0.998 || z <= 0.0 || z >= 1.0 { return 1.0 }
+    let bias = std.f64.max(sm.bias * (1.2 + 2.5 * slope), 0.0035)
+    let z_cmp = z - bias
+    let rf = sm.res.to_f64()
+    let cx = (u * rf).floor().to_i64()
+    let cy = (v * rf).floor().to_i64()
+    let max_i = (sm.res - 1).to_i64()
+    let lit: f64 = 0.0
+    for dy in -1i64..2 {
+        let sy = if cy + dy < 0 { 0u64 } else if cy + dy > max_i { sm.res - 1 } else { (cy + dy).to_u64() }
+        let row = sy * sm.res
+        for dx in -1i64..2 {
+            let sx = if cx + dx < 0 { 0u64 } else if cx + dx > max_i { sm.res - 1 } else { (cx + dx).to_u64() }
+            if z_cmp <= sm.depth[row + sx] { lit += 1.0 }
+        }
+    }
+    lit / 9.0
+}
+
+// ---------------------------------------------------------------------------
+// Background, Environment IBL, Tone Mapping & PBR Shading
+// ---------------------------------------------------------------------------
+
+priv fn background_color(bg: Background, y_norm: f64) -> Color {
+    match bg {
+        .Solid(c) => c
+        .Gradient { top, horizon, bottom } => {
+            if y_norm <= 0.55 {
+                top.lerp(horizon, clamp01(y_norm / 0.55))
+            } else {
+                horizon.lerp(bottom, clamp01((y_norm - 0.55) / 0.45))
+            }
+        }
+    }
+}
+
+priv fn env_reflect_color(bg: Background, refl: Vec3) -> Color {
+    let t = clamp01(0.5 - refl.y * 0.5)
+    match bg {
+        .Solid(c) => {
+            let sky_hint = Color.from_hex(0xdbe4f0).scale(0.35)
+            let floor_hint = c.scale(0.6)
+            let base = sky_hint.lerp(floor_hint, t)
+            let rv = clamp01(refl.y * 0.7 + 0.3)
+            let rim = rv * rv * rv
+            base.add(Color.white().scale(0.28 * rim))
+        }
+        .Gradient { top, horizon, bottom } => {
+            let env = background_color(.Gradient { top, horizon, bottom }, t)
+            let ry = clamp01(refl.y)
+            let ry2 = ry * ry
+            let highlight = ry2 * ry2 * 0.45
+            env.scale(1.15).add(Color.white().scale(highlight))
+        }
+    }
+}
+
+priv fn apply_tone_mapping(c: Color, mode: ToneMapping, exposure: f64) -> Color {
+    let r = std.f64.max(0.0, c.r * exposure)
+    let g = std.f64.max(0.0, c.g * exposure)
+    let b = std.f64.max(0.0, c.b * exposure)
+    match mode {
+        .None => Color.rgb(clamp01(r), clamp01(g), clamp01(b))
+        .Linear => Color.rgb(clamp01(r), clamp01(g), clamp01(b))
+        .Reinhard => Color.rgb(r / (1.0 + r), g / (1.0 + g), b / (1.0 + b))
+        .ACESFilmic => Color.rgb(aces_channel(r), aces_channel(g), aces_channel(b))
+    }
+}
+
+priv fn aces_channel(x: f64) -> f64 {
+    let a = 2.51
+    let b = 0.03
+    let c = 2.43
+    let d = 0.59
+    let e = 0.14
+    clamp01((x * (a * x + b)) / (x * (c * x + d) + e))
+}
+
+priv fn fast_srgb_u8(lin: f64) -> u8 {
+    let x = clamp01(lin)
+    let s = if x <= 0.0031308 {
+        x * 12.92
+    } else {
+        let s1 = std.f64.sqrt(x)
+        let s2 = std.f64.sqrt(s1)
+        let s3 = std.f64.sqrt(s2)
+        clamp01(0.585122381 * s1 + 0.783140355 * s2 - 0.368262736 * s3)
+    }
+    clamp_f64((s * 255.0 + 0.5).floor(), 0.0, 255.0).to_u8()
+}
+
+priv fn fresnel_schlick(cos_theta: f64, f0: Color) -> Color {
+    let u = clamp01(1.0 - cos_theta)
+    let u2 = u * u
+    let p = u2 * u2 * u
+    Color.rgb(
+        f0.r + (1.0 - f0.r) * p
+        f0.g + (1.0 - f0.g) * p
+        f0.b + (1.0 - f0.b) * p
+    )
+}
+
+priv fn distribution_ggx(ndh: f64, a2: f64) -> f64 {
+    let d = ndh * ndh * (a2 - 1.0) + 1.0
+    a2 / std.f64.max(PI * d * d, 1.0e-7)
+}
+
+priv fn geometry_schlick_ggx(ndv: f64, k: f64) -> f64 {
+    ndv / std.f64.max(ndv * (1.0 - k) + k, 1.0e-7)
+}
+
+priv fn shade_pixel(
+    s: Scene,
+    sm: ShadowMap,
+    cam_pos: Vec3,
+    mat: Material,
+    world_pos: Vec3,
+    n_in: Vec3,
+    uv: Vec2,
+    vcol: Color,
+    ndc_z: f64,
+    receive_shadow: bool,
+) -> (Color, f64) {
+    let base = mat.color
+    let alpha = mat.opacity
+    if mat.vertex_colors {
+        base = base.mul(vcol)
+    }
+    if mat.map is .Some(tid) {
+        if s.textures.get_view(tid) is .Some(tex) {
+            let (tc, ta) = tex.sample(uv.x, uv.y)
+            base = base.mul(tc)
+            alpha *= ta
+        }
+    }
+
+    let n = n_in.normalize()
+
+    let lit = match mat.kind {
+        .Basic | .LineBasic | .Points => base
+        .Normal => Color.rgb(n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, n.z * 0.5 + 0.5)
+        .Depth => {
+            let d = clamp01(1.0 - ndc_z)
+            Color.rgb(d, d, d)
+        }
+        .Lambert | .Phong | .Standard | .Toon => {
+            let v_dir = cam_pos.sub(world_pos).normalize()
+            let ndv = std.f64.max(n.dot(v_dir), 0.001)
+            let acc = mat.emissive.scale(mat.emissive_intensity)
+
+            // Precompute PBR params when needed
+            let rough = clamp_f64(mat.roughness, 0.045, 1.0)
+            let metal = clamp01(mat.metalness)
+            let alpha_r = rough * rough
+            let a2 = alpha_r * alpha_r
+            let k_geom = (rough + 1.0) * (rough + 1.0) / 8.0
+            let f0 = Color.rgb(0.04, 0.04, 0.04).lerp(base, metal)
+
+            // Studio IBL ambient/reflection for Standard PBR
+            if mat.kind is .Standard {
+                let refl = v_dir.neg().reflect(n).normalize()
+                let env_col = env_reflect_color(s.background, refl)
+                let f_env = fresnel_schlick(ndv, f0)
+                let spec_ibl = env_col.mul(f_env).scale((1.0 - rough * 0.72) * (0.35 + 0.65 * metal))
+                let diff_ibl = env_col.mul(base).scale((1.0 - metal) * 0.14)
+                acc = acc.add(spec_ibl).add(diff_ibl)
+            }
+
+            for li in 0u64..s.lights.len() {
+                let light = s.lights[li]
+                match light.kind {
+                    .Ambient => {
+                        let k_diff = if mat.kind is .Standard { 1.0 - metal } else { 1.0 }
+                        acc = acc.add(base.mul(light.color).scale(light.intensity * k_diff))
+                    }
+                    .Hemisphere => {
+                        let hemi_t = clamp01(n.y * 0.5 + 0.5)
+                        let hcol = light.ground_color.lerp(light.color, hemi_t)
+                        let k_diff = if mat.kind is .Standard { 1.0 - metal } else { 1.0 }
+                        acc = acc.add(base.mul(hcol).scale(light.intensity * k_diff))
+                    }
+                    .Directional | .Point | .Spot => {
+                        let (l_dir, atten) = match light.kind {
+                            .Directional => (light.position.sub(light.target).normalize(), 1.0f64)
+                            .Point => {
+                                let delta = light.position.sub(world_pos)
+                                let dist = delta.length()
+                                if dist < EPS {
+                                    (Vec3.unit_y(), 1.0f64)
+                                } else {
+                                    let fall = if light.distance > 0.0 {
+                                        let q = dist / light.distance
+                                        let q2 = q * q
+                                        let ratio = clamp01(1.0 - q2 * q2)
+                                        (ratio * ratio) / (1.0 + dist * dist * 0.15)
+                                    } else {
+                                        1.0 / (1.0 + 0.08 * dist + 0.04 * dist * dist)
+                                    }
+                                    (delta.scale(1.0 / dist), fall)
+                                }
+                            }
+                            .Spot => {
+                                let delta = light.position.sub(world_pos)
+                                let dist = delta.length()
+                                if dist < EPS {
+                                    (Vec3.unit_y(), 0.0f64)
+                                } else {
+                                    let ld = delta.scale(1.0 / dist)
+                                    let spot_dir = light.target.sub(light.position).normalize()
+                                    let cos_a = ld.neg().dot(spot_dir)
+                                    let outer = std.f64.cos(light.angle)
+                                    let inner = std.f64.cos(light.angle * (1.0 - light.penumbra))
+                                    let cone = if cos_a <= outer {
+                                        0.0
+                                    } else if inner <= outer {
+                                        1.0
+                                    } else {
+                                        smoothstep_f64(outer, inner, cos_a)
+                                    }
+                                    let fall = if light.distance > 0.0 {
+                                        let q = dist / light.distance
+                                        let q2 = q * q
+                                        let ratio = clamp01(1.0 - q2 * q2)
+                                        (ratio * ratio) / (1.0 + dist * dist * 0.12)
+                                    } else {
+                                        1.0 / (1.0 + 0.08 * dist + 0.04 * dist * dist)
+                                    }
+                                    (ld, cone * fall)
+                                }
+                            }
+                            _ => (Vec3.unit_y(), 0.0f64)
+                        }
+                        if atten <= 1.0e-5 { continue }
+                        let ndl = n.dot(l_dir)
+                        if ndl <= 0.0 { continue }
+
+                        let shadow = if receive_shadow && sm.enabled && li == sm.light_idx {
+                            sample_shadow(sm, world_pos, n, ndl)
+                        } else {
+                            1.0
+                        }
+                        if shadow <= 1.0e-5 { continue }
+
+                        let radiance = light.color.scale(light.intensity * atten * shadow)
+                        match mat.kind {
+                            .Lambert => {
+                                acc = acc.add(base.mul(radiance).scale(ndl))
+                            }
+                            .Toon => {
+                                let steps = mat.toon_steps.to_f64()
+                                let q = (ndl * steps).ceil() / steps
+                                acc = acc.add(base.mul(radiance).scale(q))
+                            }
+                            .Phong => {
+                                let diff = base.mul(radiance).scale(ndl)
+                                let h_dir = l_dir.add(v_dir).normalize()
+                                let spec_pow = std.f64.pow(std.f64.max(n.dot(h_dir), 0.0), mat.shininess)
+                                let spec = mat.specular.mul(radiance).scale(spec_pow)
+                                acc = acc.add(diff).add(spec)
+                            }
+                            .Standard => {
+                                let h_dir = l_dir.add(v_dir).normalize()
+                                let ndh = std.f64.max(n.dot(h_dir), 0.0)
+                                let hdv = std.f64.max(h_dir.dot(v_dir), 0.0)
+                                let f_term = fresnel_schlick(hdv, f0)
+                                let d_term = distribution_ggx(ndh, a2)
+                                let g_term = geometry_schlick_ggx(ndv, k_geom) * geometry_schlick_ggx(ndl, k_geom)
+                                let spec_scale = (d_term * g_term) / std.f64.max(4.0 * ndv * ndl, 0.001)
+                                let spec = f_term.scale(spec_scale)
+                                let kd_r = (1.0 - f_term.r) * (1.0 - metal)
+                                let kd_g = (1.0 - f_term.g) * (1.0 - metal)
+                                let kd_b = (1.0 - f_term.b) * (1.0 - metal)
+                                let diff = Color.rgb(kd_r * base.r / PI, kd_g * base.g / PI, kd_b * base.b / PI)
+                                acc = acc.add(diff.add(spec).mul(radiance).scale(ndl * PI))
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            acc
+        }
+    }
+
+    // Apply scene fog
+    let dist = cam_pos.distance_to(world_pos)
+    let (fog_f, fog_col) = s.fog.factor(dist)
+    let final_c = if fog_f > 0.0 { lit.lerp(fog_col, fog_f) } else { lit }
+    (final_c, clamp01(alpha))
+}
+
+// ---------------------------------------------------------------------------
+// Band Rasterizer (Parallel per-strip execution)
+// ---------------------------------------------------------------------------
+
+priv fn draw_line_in_band(
+    mut rgb_buf: [Color],
+    mut z_buf: [f64],
+    width: u64,
+    y_start: u64,
+    y_end: u64,
+    ln: ScreenLine,
+) {
+    let dx = ln.x1 - ln.x0
+    let dy = ln.y1 - ln.y0
+    let steps_f = std.f64.max(std.f64.abs(dx), std.f64.abs(dy))
+    let steps = clamp_f64(steps_f.ceil(), 1.0, 8192.0).to_u64()
+    let band_h = y_end - y_start
+    for i in 0u64..steps + 1 {
+        let t = i.to_f64() / steps.to_f64()
+        let fx = ln.x0 + dx * t
+        let fy = ln.y0 + dy * t
+        if fx < 0.0 || fy < y_start.to_f64() || fx >= width.to_f64() || fy >= y_end.to_f64() { continue }
+        let px = fx.to_u64()
+        let py = fy.to_u64()
+        let ly = py - y_start
+        if ly >= band_h || px >= width { continue }
+        let z = (ln.z0 + (ln.z1 - ln.z0) * t) - 0.0005
+        let idx = ly * width + px
+        if !ln.depth_test || (z >= 0.0 && z <= z_buf[idx]) {
+            if ln.depth_test { z_buf[idx] = z }
+            rgb_buf[idx] = ln.c0.lerp(ln.c1, t)
+        }
+    }
+}
+
+priv fn rasterize_tri_in_band(
+    s: Scene,
+    sm: ShadowMap,
+    cam_pos: Vec3,
+    mut rgb_buf: [Color],
+    mut z_buf: [f64],
+    width: u64,
+    y_start: u64,
+    y_end: u64,
+    tri: ScreenTri,
+    is_transparent: bool,
+) {
+    if tri.max_y < y_start || tri.min_y >= y_end { return }
+    let ys = if tri.min_y > y_start { tri.min_y } else { y_start }
+    let ye = if tri.max_y < y_end - 1 { tri.max_y } else { y_end - 1 }
+    let mat = s.materials[tri.mat_id]
+
+    let e0_dx = tri.x2 - tri.x1
+    let e0_dy = tri.y2 - tri.y1
+    let e1_dx = tri.x0 - tri.x2
+    let e1_dy = tri.y0 - tri.y2
+
+    for py in ys..ye + 1 {
+        let fy = py.to_f64() + 0.5
+        let row = (py - y_start) * width
+        for px in tri.min_x..tri.max_x + 1 {
+            let fx = px.to_f64() + 0.5
+            let w0 = (e0_dx * (fy - tri.y1) - e0_dy * (fx - tri.x1)) * tri.inv_area
+            if w0 < -1.0e-7 { continue }
+            let w1 = (e1_dx * (fy - tri.y2) - e1_dy * (fx - tri.x2)) * tri.inv_area
+            if w1 < -1.0e-7 { continue }
+            let w2 = 1.0 - w0 - w1
+            if w2 < -1.0e-7 { continue }
+
+            let z = w0 * tri.z0 + w1 * tri.z1 + w2 * tri.z2
+            if z < 0.0 || z > 1.0 { continue }
+            let idx = row + px
+            if mat.depth_test && z > z_buf[idx] { continue }
+
+            // Perspective-correct interpolation weights
+            let pw0 = w0 * tri.iw0
+            let pw1 = w1 * tri.iw1
+            let pw2 = w2 * tri.iw2
+            let psum = pw0 + pw1 + pw2
+            let pinv = if psum > 1.0e-12 { 1.0 / psum } else { 1.0 }
+            let c0 = pw0 * pinv
+            let c1 = pw1 * pinv
+            let c2 = pw2 * pinv
+
+            let wp = tri.wp0.scale(c0).add(tri.wp1.scale(c1)).add(tri.wp2.scale(c2))
+            let wn_raw = if mat.flat_shading {
+                tri.flat_normal
+            } else {
+                tri.wn0.scale(c0).add(tri.wn1.scale(c1)).add(tri.wn2.scale(c2))
+            }
+            let wn = if tri.backfacing { wn_raw.neg() } else { wn_raw }
+            let uv = tri.uv0.scale(c0).add(tri.uv1.scale(c1)).add(tri.uv2.scale(c2))
+            let vc = tri.c0.scale(c0).add(tri.c1.scale(c1)).add(tri.c2.scale(c2))
+
+            let (col, alpha) = shade_pixel(s, sm, cam_pos, mat, wp, wn, uv, vc, z, tri.receive_shadow)
+            if is_transparent || alpha < 0.999 {
+                if alpha <= 0.001 { continue }
+                rgb_buf[idx] = rgb_buf[idx].lerp(col, alpha)
+                if mat.depth_write && !is_transparent { z_buf[idx] = z }
+            } else {
+                rgb_buf[idx] = col
+                if mat.depth_write { z_buf[idx] = z }
+            }
+        }
+    }
+}
+
+priv fn render_band(
+    s: Scene,
+    sm: ShadowMap,
+    cam_pos: Vec3,
+    opaque: [ScreenTri],
+    trans: [ScreenTri],
+    lines: [ScreenLine],
+    points: [ScreenPoint],
+    width: u64,
+    total_h: u64,
+    y_start: u64,
+    y_end: u64,
+    tone: ToneMapping,
+    exposure: f64,
+) -> Vec<u8> {
+    let band_h = y_end - y_start
+    let count = width * band_h
+    let rgb = Vec.filled<Color>(count, Color.black())
+    let zbuf = Vec.filled<f64>(count, 1.0)
+    let hf = if total_h > 1 { (total_h - 1).to_f64() } else { 1.0 }
+
+    // Clear band with background
+    for ly in 0u64..band_h {
+        let bg = background_color(s.background, (y_start + ly).to_f64() / hf)
+        let row = ly * width
+        for px in 0u64..width {
+            rgb[row + px] = bg
+        }
+    }
+
+    // 1. Opaque triangles
+    for i in 0u64..opaque.len() {
+        let tri = opaque[i]
+        rasterize_tri_in_band(s, sm, cam_pos, mut rgb.view_of_mut(), mut zbuf.view_of_mut(), width, y_start, y_end, tri, false)
+    }
+
+    // 2. Transparent triangles (pre-sorted back-to-front)
+    for i in 0u64..trans.len() {
+        let tri = trans[i]
+        rasterize_tri_in_band(s, sm, cam_pos, mut rgb.view_of_mut(), mut zbuf.view_of_mut(), width, y_start, y_end, tri, true)
+    }
+
+    // 3. Lines & wireframe edges
+    for i in 0u64..lines.len() {
+        draw_line_in_band(mut rgb.view_of_mut(), mut zbuf.view_of_mut(), width, y_start, y_end, lines[i])
+    }
+
+    // 4. Points
+    for i in 0u64..points.len() {
+        let pt = points[i]
+        let rad = std.f64.max(1.0, pt.size * 0.5)
+        let r2 = rad * rad
+        let x0 = clamp_f64((pt.x - rad).floor(), 0.0, (width - 1).to_f64()).to_u64()
+        let x1 = clamp_f64((pt.x + rad).ceil(), 0.0, (width - 1).to_f64()).to_u64()
+        let y0f = std.f64.max((pt.y - rad).floor(), y_start.to_f64())
+        let y1f = std.f64.min((pt.y + rad).ceil(), (y_end - 1).to_f64())
+        if y1f < y0f { continue }
+        let y0 = y0f.to_u64()
+        let y1 = y1f.to_u64()
+        for py in y0..y1 + 1 {
+            let dy = (py.to_f64() + 0.5) - pt.y
+            let row = (py - y_start) * width
+            for px in x0..x1 + 1 {
+                let dx = (px.to_f64() + 0.5) - pt.x
+                if dx * dx + dy * dy > r2 { continue }
+                let idx = row + px
+                if !pt.depth_test || (pt.z >= 0.0 && pt.z <= zbuf[idx]) {
+                    if pt.depth_test { zbuf[idx] = pt.z }
+                    rgb[idx] = pt.color
+                }
+            }
+        }
+    }
+
+    // Tone map & convert linear RGB -> sRGB RGBA8
+    let out = Vec.with_capacity<u8>(count * 4)
+    for c in rgb {
+        let mapped = apply_tone_mapping(c, tone, exposure)
+        out.push(fast_srgb_u8(mapped.r))
+        out.push(fast_srgb_u8(mapped.g))
+        out.push(fast_srgb_u8(mapped.b))
+        out.push(255u8)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Main Renderer Entry Point
+// ---------------------------------------------------------------------------
+
+/// Renders `scene` from `camera` into an RGBA8 Framebuffer using all available CPUs.
+pub fn render_scene(s: Scene, cam: Camera, cfg: RenderConfig) -> Framebuffer needs { std.tasks.Tasks } {
+    let ss = if cfg.ssaa >= 2 { 2u64 } else { 1u64 }
+    let w = cfg.width * ss
+    let h = cfg.height * ss
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+
+    let (sm, shadow_tris) = if cfg.shadows { build_shadow_map(s) } else { (empty_shadow_map(), 0u64) }
+
+    let vp = cam.view_projection_matrix()
+    let frustum = Frustum.from_projection_matrix(vp)
+
+    let opaque = Vec.new<ScreenTri>()
+    let trans = Vec.new<ScreenTri>()
+    let lines = Vec.new<ScreenLine>()
+    let points = Vec.new<ScreenPoint>()
+
+    let submitted: u64 = 0
+    let culled: u64 = 0
+
+    for nid in 0u64..s.nodes.len() {
+        let obj = s.nodes[nid]
+        if !s.is_effectively_visible(nid) { continue }
+        let .Some(gid) = obj.geometry else { continue }
+        let .Some(mid) = obj.material else { continue }
+        if gid >= s.geometries.len() || mid >= s.materials.len() { continue }
+        let g = s.geometries[gid]
+        let mat = s.materials[mid]
+        let nverts = g.positions.len()
+        if nverts == 0 { continue }
+
+        // Frustum cull whole object via world bounding sphere
+        let ws = g.bounding_sphere.apply_mat4(obj.matrix_world)
+        if ws.radius > 0.0 && !frustum.intersects_sphere(ws) {
+            if obj.kind is .Mesh {
+                let tc = g.triangle_count()
+                submitted += tc
+                culled += tc
+            }
+            continue
+        }
+
+        let mw = obj.matrix_world
+        let nm = Mat3.normal_matrix(mw)
+        let mvp = vp.mul(mw)
+        let has_n = g.normals.len() == nverts
+        let has_uv = g.uvs.len() == nverts
+        let has_col = g.colors.len() == nverts
+
+        // Transform all vertices of this geometry once
+        let cverts = Vec.with_capacity<ClipVert>(nverts)
+        for i in 0u64..nverts {
+            let p = g.positions[i]
+            let clip = mvp.mul_vec4(Vec4.from_vec3(p, 1.0))
+            let wp = p.apply_mat4(mw)
+            let wn = if has_n { g.normals[i].apply_mat3(nm).normalize() } else { Vec3.unit_y() }
+            let uv = if has_uv { g.uvs[i] } else { Vec2.zero() }
+            let col = if has_col { g.colors[i] } else { Color.white() }
+            cverts.push(ClipVert { clip, world_pos: wp, world_normal: wn, uv, color: col })
+        }
+
+        match obj.kind {
+            .Points => {
+                for i in 0u64..nverts {
+                    let cv = cverts[i]
+                    if cv.clip.w <= EPS || cv.clip.z < (0.0 - cv.clip.w) || cv.clip.z > cv.clip.w { continue }
+                    let iw = 1.0 / cv.clip.w
+                    let nx = cv.clip.x * iw
+                    let ny = cv.clip.y * iw
+                    if nx < -1.1 || nx > 1.1 || ny < -1.1 || ny > 1.1 { continue }
+                    let col = if mat.vertex_colors { mat.color.mul(cv.color) } else { mat.color }
+                    points.push(ScreenPoint {
+                        x: (nx * 0.5 + 0.5) * wf
+                        y: (0.5 - ny * 0.5) * hf
+                        z: cv.clip.z * iw * 0.5 + 0.5
+                        color: col
+                        size: mat.point_size * ss.to_f64()
+                        depth_test: mat.depth_test
+                    })
+                }
+            }
+            .LineSegments => {
+                let seg_count = if g.indices.len() > 0 { g.indices.len() / 2 } else { nverts / 2 }
+                let indexed = g.indices.len() > 0
+                for s_i in 0u64..seg_count {
+                    let i0 = if indexed { g.indices[s_i * 2] } else { s_i * 2 }
+                    let i1 = if indexed { g.indices[s_i * 2 + 1] } else { s_i * 2 + 1 }
+                    push_clipped_line(mut lines, cverts[i0], cverts[i1], mat, wf, hf)
+                }
+            }
+            .Mesh => {
+                let tri_count = g.triangle_count()
+                let indexed = g.indices.len() > 0
+                let wire = mat.wireframe || cfg.wireframe_override
+                let is_trans = mat.transparent || mat.opacity < 0.999
+                for t in 0u64..tri_count {
+                    submitted += 1
+                    let i0 = if indexed { g.indices[t * 3] } else { t * 3 }
+                    let i1 = if indexed { g.indices[t * 3 + 1] } else { t * 3 + 1 }
+                    let i2 = if indexed { g.indices[t * 3 + 2] } else { t * 3 + 2 }
+                    let v0 = cverts[i0]
+                    let v1 = cverts[i1]
+                    let v2 = cverts[i2]
+
+                    // Quick clip-space trivial reject
+                    if (v0.clip.x < 0.0 - v0.clip.w && v1.clip.x < 0.0 - v1.clip.w && v2.clip.x < 0.0 - v2.clip.w)
+                    || (v0.clip.x > v0.clip.w && v1.clip.x > v1.clip.w && v2.clip.x > v2.clip.w)
+                    || (v0.clip.y < 0.0 - v0.clip.w && v1.clip.y < 0.0 - v1.clip.w && v2.clip.y < 0.0 - v2.clip.w)
+                    || (v0.clip.y > v0.clip.w && v1.clip.y > v1.clip.w && v2.clip.y > v2.clip.w)
+                    || (v0.clip.z < 0.0 - v0.clip.w && v1.clip.z < 0.0 - v1.clip.w && v2.clip.z < 0.0 - v2.clip.w)
+                    || (v0.clip.z > v0.clip.w && v1.clip.z > v1.clip.w && v2.clip.z > v2.clip.w) {
+                        culled += 1
+                        continue
+                    }
+
+                    // Near & far clip only if needed
+                    let needs_clip = (v0.clip.z + v0.clip.w < 0.0) || (v1.clip.z + v1.clip.w < 0.0) || (v2.clip.z + v2.clip.w < 0.0)
+                        || (v0.clip.w - v0.clip.z < 0.0) || (v1.clip.w - v1.clip.z < 0.0) || (v2.clip.w - v2.clip.z < 0.0)
+                    let poly = if needs_clip {
+                        let p1 = clip_poly_plane([v0, v1, v2], 0)
+                        clip_poly_plane(p1.view_of(), 1)
+                    } else {
+                        let p0 = Vec.with_capacity<ClipVert>(3)
+                        p0.push(v0); p0.push(v1); p0.push(v2)
+                        p0
+                    }
+                    if poly.len() < 3 {
+                        culled += 1
+                        continue
+                    }
+                    for k in 1u64..poly.len() - 1 {
+                        let a = poly[0]
+                        let b = poly[k]
+                        let c = poly[k + 1]
+                        if wire {
+                            push_clipped_line(mut lines, a, b, mat, wf, hf)
+                            push_clipped_line(mut lines, b, c, mat, wf, hf)
+                            push_clipped_line(mut lines, c, a, mat, wf, hf)
+                            continue
+                        }
+                        let iw0 = 1.0 / a.clip.w
+                        let iw1 = 1.0 / b.clip.w
+                        let iw2 = 1.0 / c.clip.w
+                        let sx0 = (a.clip.x * iw0 * 0.5 + 0.5) * wf
+                        let sy0 = (0.5 - a.clip.y * iw0 * 0.5) * hf
+                        let sz0 = a.clip.z * iw0 * 0.5 + 0.5
+                        let sx1 = (b.clip.x * iw1 * 0.5 + 0.5) * wf
+                        let sy1 = (0.5 - b.clip.y * iw1 * 0.5) * hf
+                        let sz1 = b.clip.z * iw1 * 0.5 + 0.5
+                        let sx2 = (c.clip.x * iw2 * 0.5 + 0.5) * wf
+                        let sy2 = (0.5 - c.clip.y * iw2 * 0.5) * hf
+                        let sz2 = c.clip.z * iw2 * 0.5 + 0.5
+
+                        let area = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0)
+                        if std.f64.abs(area) < 1.0e-5 {
+                            culled += 1
+                            continue
+                        }
+                        // Front-facing (CCW in NDC) has area < 0 in Y-down screen space
+                        let backfacing = area > 0.0
+                        if (mat.side is .FrontSide) && backfacing {
+                            culled += 1
+                            continue
+                        }
+                        if (mat.side is .BackSide) && !backfacing {
+                            culled += 1
+                            continue
+                        }
+
+                        let min_xf = std.f64.min(sx0, std.f64.min(sx1, sx2))
+                        let max_xf = std.f64.max(sx0, std.f64.max(sx1, sx2))
+                        let min_yf = std.f64.min(sy0, std.f64.min(sy1, sy2))
+                        let max_yf = std.f64.max(sy0, std.f64.max(sy1, sy2))
+                        if max_xf < 0.0 || min_xf >= wf || max_yf < 0.0 || min_yf >= hf {
+                            culled += 1
+                            continue
+                        }
+
+                        let flat_n = b.world_pos.sub(a.world_pos).cross(c.world_pos.sub(a.world_pos)).normalize()
+                        let st = ScreenTri {
+                            x0: sx0, y0: sy0, z0: sz0, iw0
+                            x1: sx1, y1: sy1, z1: sz1, iw1
+                            x2: sx2, y2: sy2, z2: sz2, iw2
+                            inv_area: 1.0 / area
+                            min_x: clamp_f64(min_xf.floor(), 0.0, wf - 1.0).to_u64()
+                            max_x: clamp_f64(max_xf.ceil(), 0.0, wf - 1.0).to_u64()
+                            min_y: clamp_f64(min_yf.floor(), 0.0, hf - 1.0).to_u64()
+                            max_y: clamp_f64(max_yf.ceil(), 0.0, hf - 1.0).to_u64()
+                            wp0: a.world_pos, wp1: b.world_pos, wp2: c.world_pos
+                            wn0: a.world_normal, wn1: b.world_normal, wn2: c.world_normal
+                            uv0: a.uv, uv1: b.uv, uv2: c.uv
+                            c0: a.color, c1: b.color, c2: c.color
+                            flat_normal: flat_n
+                            mat_id: mid
+                            receive_shadow: obj.receive_shadow
+                            backfacing
+                            depth_key: (sz0 + sz1 + sz2) / 3.0
+                        }
+                        if is_trans { trans.push(st) } else { opaque.push(st) }
+                    }
+                }
+            }
+            .Group => {}
+        }
+    }
+
+    // Sort transparent triangles back-to-front (largest depth first)
+    if trans.len() > 1 {
+        trans.sort_by { a, b =>
+            if a.depth_key > b.depth_key { std.Ordering.Less }
+            else if a.depth_key < b.depth_key { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        }
+    }
+
+    // Divide image into horizontal bands for parallel multi-core rasterization
+    let workers = std.tasks.Tasks.width()
+    let band_count = if workers <= 1 || h < 64 {
+        1u64
+    } else {
+        let target = workers * 4
+        if target > h { h } else { target }
+    }
+    let ranges = Vec.with_capacity<(u64, u64)>(band_count)
+    for bi in 0u64..band_count {
+        let y0 = (bi * h) / band_count
+        let y1 = ((bi + 1) * h) / band_count
+        if y1 > y0 { ranges.push((y0, y1)) }
+    }
+
+    let strips = std.tasks.par_map(ranges.view_of()) { pair =>
+        render_band(s, sm, cam.position, opaque.view_of(), trans.view_of(), lines.view_of(), points.view_of(), w, h, pair.0, pair.1, cfg.tone_mapping, cfg.exposure)
+    }
+
+    let full_rgba = Vec.with_capacity<u8>(w * h * 4)
+    for strip in move strips {
+        for b in strip { full_rgba.push(b) }
+    }
+
+    let final_rgba = if ss == 2 {
+        downsample_2x2(full_rgba.view_of(), cfg.width, cfg.height)
+    } else {
+        move full_rgba
+    }
+
+    let drawn = opaque.len() + trans.len()
+    Framebuffer {
+        width: cfg.width
+        height: cfg.height
+        rgba: move final_rgba
+        stats: RenderStats {
+            width: cfg.width
+            height: cfg.height
+            triangles_submitted: submitted
+            triangles_culled: culled
+            triangles_drawn: drawn
+            shadow_triangles: shadow_tris
+            lines_drawn: lines.len()
+            points_drawn: points.len()
+        }
+    }
+}
+
+priv fn push_clipped_line(mut lines: Vec<ScreenLine>, a_in: ClipVert, b_in: ClipVert, mat: Material, wf: f64, hf: f64) {
+    let a = a_in
+    let b = b_in
+    let da = a.clip.z + a.clip.w
+    let db = b.clip.z + b.clip.w
+    if da < 0.0 && db < 0.0 { return }
+    if da < 0.0 {
+        let t = clamp01(da / (da - db))
+        a = lerp_clip_vert(a, b, t)
+    } else if db < 0.0 {
+        let t = clamp01(da / (da - db))
+        b = lerp_clip_vert(a, b, t)
+    }
+    if std.f64.abs(a.clip.w) < EPS || std.f64.abs(b.clip.w) < EPS { return }
+    let iwa = 1.0 / a.clip.w
+    let iwb = 1.0 / b.clip.w
+    let col0 = if mat.vertex_colors { mat.color.mul(a.color) } else { mat.color }
+    let col1 = if mat.vertex_colors { mat.color.mul(b.color) } else { mat.color }
+    lines.push(ScreenLine {
+        x0: (a.clip.x * iwa * 0.5 + 0.5) * wf
+        y0: (0.5 - a.clip.y * iwa * 0.5) * hf
+        z0: a.clip.z * iwa * 0.5 + 0.5
+        x1: (b.clip.x * iwb * 0.5 + 0.5) * wf
+        y1: (0.5 - b.clip.y * iwb * 0.5) * hf
+        z1: b.clip.z * iwb * 0.5 + 0.5
+        c0: col0
+        c1: col1
+        depth_test: mat.depth_test
+    })
+}
+
+priv fn downsample_2x2(src: [u8], out_w: u64, out_h: u64) -> Vec<u8> {
+    let in_w = out_w * 2
+    let out = Vec.with_capacity<u8>(out_w * out_h * 4)
+    for y in 0u64..out_h {
+        let r0 = (y * 2) * in_w
+        let r1 = (y * 2 + 1) * in_w
+        for x in 0u64..out_w {
+            let x0 = x * 2
+            let x1 = x0 + 1
+            let i00 = (r0 + x0) * 4
+            let i10 = (r0 + x1) * 4
+            let i01 = (r1 + x0) * 4
+            let i11 = (r1 + x1) * 4
+            for ch in 0u64..4 {
+                let avg = (src[i00 + ch].to_u64() + src[i10 + ch].to_u64() + src[i01 + ch].to_u64() + src[i11 + ch].to_u64() + 2) / 4
+                out.push(avg.to_u8())
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Three.js SVGRenderer (Painter's-Algorithm Vector 3D Renderer)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+struct SvgPoly {
+    x0: f64, y0: f64
+    x1: f64, y1: f64
+    x2: f64, y2: f64
+    depth: f64
+    fill: Color
+    opacity: f64
+    wireframe: bool
+}
+
+priv fn hex_rgb(c: Color) -> str {
+    let (r, g, b) = c.to_srgb_u8()
+    let bs: [u8; 3] = [r, g, b]
+    let h = std.enc.hex_str(bs)
+    "#$h"
+}
+
+priv fn fmt1(v: f64) -> str {
+    let scaled = (v * 10.0 + (if v >= 0.0 { 0.5 } else { -0.5 })).trunc().to_i64()
+    let neg = scaled < 0
+    let a = if neg { (0 - scaled).to_u64() } else { scaled.to_u64() }
+    let w = a / 10
+    let f = a % 10
+    let sign = if neg && a > 0 { "-" } else { "" }
+    if f == 0 { "$sign$w" } else { "$sign$w.$f" }
+}
+
+pub fn render_svg(s: Scene, cam: Camera, width: u64, height: u64, tone: ToneMapping, exposure: f64) -> str {
+    let wf = width.to_f64()
+    let hf = height.to_f64()
+    let vp = cam.view_projection_matrix()
+    let sm = empty_shadow_map()
+    let polys = Vec.new<SvgPoly>()
+
+    for nid in 0u64..s.nodes.len() {
+        let obj = s.nodes[nid]
+        if !(obj.kind is .Mesh) || !s.is_effectively_visible(nid) { continue }
+        let .Some(gid) = obj.geometry else { continue }
+        let .Some(mid) = obj.material else { continue }
+        if gid >= s.geometries.len() || mid >= s.materials.len() { continue }
+        let g = s.geometries[gid]
+        let mat = s.materials[mid]
+        let mw = obj.matrix_world
+        let mvp = vp.mul(mw)
+        let tri_count = g.triangle_count()
+        let indexed = g.indices.len() > 0
+
+        for t in 0u64..tri_count {
+            let i0 = if indexed { g.indices[t * 3] } else { t * 3 }
+            let i1 = if indexed { g.indices[t * 3 + 1] } else { t * 3 + 1 }
+            let i2 = if indexed { g.indices[t * 3 + 2] } else { t * 3 + 2 }
+            let p0 = g.positions[i0]
+            let p1 = g.positions[i1]
+            let p2 = g.positions[i2]
+            let c0 = mvp.mul_vec4(Vec4.from_vec3(p0, 1.0))
+            let c1 = mvp.mul_vec4(Vec4.from_vec3(p1, 1.0))
+            let c2 = mvp.mul_vec4(Vec4.from_vec3(p2, 1.0))
+            if c0.w <= EPS || c1.w <= EPS || c2.w <= EPS { continue }
+            if c0.z + c0.w < 0.0 || c1.z + c1.w < 0.0 || c2.z + c2.w < 0.0 { continue }
+
+            let sx0 = (c0.x / c0.w * 0.5 + 0.5) * wf
+            let sy0 = (0.5 - c0.y / c0.w * 0.5) * hf
+            let sz0 = c0.z / c0.w * 0.5 + 0.5
+            let sx1 = (c1.x / c1.w * 0.5 + 0.5) * wf
+            let sy1 = (0.5 - c1.y / c1.w * 0.5) * hf
+            let sz1 = c1.z / c1.w * 0.5 + 0.5
+            let sx2 = (c2.x / c2.w * 0.5 + 0.5) * wf
+            let sy2 = (0.5 - c2.y / c2.w * 0.5) * hf
+            let sz2 = c2.z / c2.w * 0.5 + 0.5
+            let area = (sx1 - sx0) * (sy2 - sy0) - (sy1 - sy0) * (sx2 - sx0)
+            if std.f64.abs(area) < 0.25 { continue }
+            let back = area > 0.0
+            if (mat.side is .FrontSide) && back { continue }
+            if (mat.side is .BackSide) && !back { continue }
+
+            let wp0 = p0.apply_mat4(mw)
+            let wp1 = p1.apply_mat4(mw)
+            let wp2 = p2.apply_mat4(mw)
+            let center = wp0.add(wp1).add(wp2).scale(1.0 / 3.0)
+            let fn_raw = wp1.sub(wp0).cross(wp2.sub(wp0)).normalize()
+            let fn_n = if back { fn_raw.neg() } else { fn_raw }
+            let uv = if g.uvs.len() == g.positions.len() {
+                g.uvs[i0].add(g.uvs[i1]).add(g.uvs[i2]).scale(1.0 / 3.0)
+            } else {
+                Vec2.new(0.5, 0.5)
+            }
+            let d = (sz0 + sz1 + sz2) / 3.0
+            let (shaded, alpha) = shade_pixel(s, sm, cam.position, mat, center, fn_n, uv, Color.white(), d, false)
+            let mapped = apply_tone_mapping(shaded, tone, exposure)
+            polys.push(SvgPoly { x0: sx0, y0: sy0, x1: sx1, y1: sy1, x2: sx2, y2: sy2, depth: d, fill: mapped, opacity: alpha, wireframe: mat.wireframe })
+        }
+    }
+
+    polys.sort_by { a, b =>
+        if a.depth > b.depth { std.Ordering.Less }
+        else if a.depth < b.depth { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"$width\" height=\"$height\" viewBox=\"0 0 $width $height\">\n")
+    match s.background {
+        .Solid(c) => {
+            let hc = hex_rgb(apply_tone_mapping(c, tone, exposure))
+            out.push_str("  <rect width=\"$width\" height=\"$height\" fill=\"$hc\"/>\n")
+        }
+        .Gradient { top, horizon, bottom } => {
+            let h1 = hex_rgb(apply_tone_mapping(top, tone, exposure))
+            let h2 = hex_rgb(apply_tone_mapping(horizon, tone, exposure))
+            let h3 = hex_rgb(apply_tone_mapping(bottom, tone, exposure))
+            out.push_str("  <defs><linearGradient id=\"bg\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0%\" stop-color=\"$h1\"/><stop offset=\"55%\" stop-color=\"$h2\"/><stop offset=\"100%\" stop-color=\"$h3\"/></linearGradient></defs>\n")
+            out.push_str("  <rect width=\"$width\" height=\"$height\" fill=\"url(#bg)\"/>\n")
+        }
+    }
+    for p in polys {
+        let col = hex_rgb(p.fill)
+        let pts = "${fmt1(p.x0)},${fmt1(p.y0)} ${fmt1(p.x1)},${fmt1(p.y1)} ${fmt1(p.x2)},${fmt1(p.y2)}"
+        if p.wireframe {
+            out.push_str("  <polygon points=\"$pts\" fill=\"none\" stroke=\"$col\" stroke-width=\"0.9\"/>\n")
+        } else if p.opacity < 0.99 {
+            out.push_str("  <polygon points=\"$pts\" fill=\"$col\" fill-opacity=\"${fmt1(p.opacity)}\" stroke=\"$col\" stroke-width=\"0.4\" stroke-linejoin=\"round\"/>\n")
+        } else {
+            out.push_str("  <polygon points=\"$pts\" fill=\"$col\" stroke=\"$col\" stroke-width=\"0.4\" stroke-linejoin=\"round\"/>\n")
+        }
+    }
+    out.push_str("</svg>\n")
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// 24-bit Truecolor ANSI Half-Block Terminal Preview
+// ---------------------------------------------------------------------------
+
+pub fn render_ansi(fb: Framebuffer, cols_in: u64, rows_in: u64) -> str {
+    let cols = if cols_in < 8 { 8u64 } else { cols_in }
+    let rows = if rows_in < 4 { 4u64 } else { rows_in }
+    let out = std.bytes.Bytes.new()
+    for r in 0u64..rows {
+        let y_top = ((r * 2) * fb.height) / (rows * 2)
+        let y_bot = ((r * 2 + 1) * fb.height) / (rows * 2)
+        let yt = if y_top >= fb.height { fb.height - 1 } else { y_top }
+        let yb = if y_bot >= fb.height { fb.height - 1 } else { y_bot }
+        for c in 0u64..cols {
+            let x = (c * fb.width) / cols
+            let xi = if x >= fb.width { fb.width - 1 } else { x }
+            let t_off = (yt * fb.width + xi) * 4
+            let b_off = (yb * fb.width + xi) * 4
+            let tr = fb.rgba[t_off]
+            let tg = fb.rgba[t_off + 1]
+            let tb = fb.rgba[t_off + 2]
+            let br = fb.rgba[b_off]
+            let bg = fb.rgba[b_off + 1]
+            let bb = fb.rgba[b_off + 2]
+            out.push_str("\u{1b}[38;2;$tr;$tg;${tb}m\u{1b}[48;2;$br;$bg;${bb}m\u{2580}")
+        }
+        out.push_str("\u{1b}[0m\n")
+    }
+    out.into_str_lossy()
+}

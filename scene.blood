@@ -1,0 +1,729 @@
+/// Three.js-compatible Scene Graph (Object3D), Cameras, Lights, Fog, OrbitControls, Raycaster, and glTF 2.0 export.
+namespace bthree
+
+pub const NO_PARENT: u64 = 18446744073709551615u64
+
+@derive(Copy, Eq)
+pub enum ObjectKind {
+    Group
+    Mesh
+    LineSegments
+    Points
+}
+
+pub struct Object3D {
+    pub id: u64
+    pub name: str
+    pub parent: u64
+    pub children: Vec<u64>
+    pub kind: ObjectKind
+    pub geometry: Option<u64>
+    pub material: Option<u64>
+    pub position: Vec3
+    pub rotation: Euler
+    pub quaternion: Quat
+    pub use_quaternion: bool
+    pub scale: Vec3
+    pub matrix: Mat4
+    pub matrix_world: Mat4
+    pub visible: bool
+    pub cast_shadow: bool
+    pub receive_shadow: bool
+}
+
+pub fn Object3D.new(id: u64, name: str, kind: ObjectKind, geometry: Option<u64>, material: Option<u64>) -> Object3D {
+    Object3D {
+        id
+        name: name.clone()
+        parent: NO_PARENT
+        children: Vec.new<u64>()
+        kind
+        geometry
+        material
+        position: Vec3.zero()
+        rotation: Euler.zero()
+        quaternion: Quat.identity()
+        use_quaternion: false
+        scale: Vec3.one()
+        matrix: Mat4.identity()
+        matrix_world: Mat4.identity()
+        visible: true
+        cast_shadow: true
+        receive_shadow: true
+    }
+}
+
+pub fn Object3D.update_matrix(mut o: Object3D) {
+    let q = if o.use_quaternion { o.quaternion } else { Quat.from_euler(o.rotation) }
+    o.quaternion = q
+    o.matrix = Mat4.compose(o.position, q, o.scale)
+}
+
+// ---------------------------------------------------------------------------
+// Lights, Background, Fog
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum LightKind {
+    Ambient
+    Hemisphere
+    Directional
+    Point
+    Spot
+}
+
+@derive(Copy)
+pub struct Light {
+    pub kind: LightKind
+    pub color: Color
+    pub ground_color: Color
+    pub intensity: f64
+    pub position: Vec3
+    pub target: Vec3
+    pub distance: f64
+    pub decay: f64
+    pub angle: f64
+    pub penumbra: f64
+    pub cast_shadow: bool
+    pub shadow_bias: f64
+    pub shadow_size: f64
+    pub shadow_near: f64
+    pub shadow_far: f64
+    pub shadow_res: u64
+}
+
+pub fn Light.ambient(color: Color, intensity: f64) -> Light {
+    Light {
+        kind: .Ambient
+        color
+        ground_color: Color.black()
+        intensity
+        position: Vec3.zero()
+        target: Vec3.zero()
+        distance: 0.0
+        decay: 2.0
+        angle: PI / 3.0
+        penumbra: 0.0
+        cast_shadow: false
+        shadow_bias: 0.002
+        shadow_size: 8.0
+        shadow_near: 0.5
+        shadow_far: 30.0
+        shadow_res: 512
+    }
+}
+
+pub fn Light.hemisphere(sky: Color, ground: Color, intensity: f64) -> Light {
+    let l = Light.ambient(sky, intensity)
+    l.kind = .Hemisphere
+    l.ground_color = ground
+    l
+}
+
+pub fn Light.directional(color: Color, intensity: f64, position: Vec3, target: Vec3) -> Light {
+    let l = Light.ambient(color, intensity)
+    l.kind = .Directional
+    l.position = position
+    l.target = target
+    l
+}
+
+pub fn Light.point(color: Color, intensity: f64, position: Vec3, distance: f64, decay: f64) -> Light {
+    let l = Light.ambient(color, intensity)
+    l.kind = .Point
+    l.position = position
+    l.distance = distance
+    l.decay = decay
+    l
+}
+
+pub fn Light.spot(color: Color, intensity: f64, position: Vec3, target: Vec3, angle: f64, penumbra: f64, distance: f64) -> Light {
+    let l = Light.ambient(color, intensity)
+    l.kind = .Spot
+    l.position = position
+    l.target = target
+    l.angle = angle
+    l.penumbra = clamp01(penumbra)
+    l.distance = distance
+    l.decay = 2.0
+    l
+}
+
+@derive(Copy)
+pub enum Background {
+    Solid(Color)
+    Gradient { top: Color, horizon: Color, bottom: Color }
+}
+
+@derive(Copy)
+pub enum Fog {
+    None
+    Linear { color: Color, near: f64, far: f64 }
+    Exp2 { color: Color, density: f64 }
+}
+
+pub fn Fog.factor(f: Fog, dist: f64) -> (f64, Color) {
+    match f {
+        .None => (0.0, Color.black())
+        .Linear { color, near, far } => {
+            if far <= near { (0.0, color) } else { (clamp01((dist - near) / (far - near)), color) }
+        }
+        .Exp2 { color, density } => {
+            let d = density * dist
+            (clamp01(1.0 - std.f64.exp(0.0 - d * d)), color)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scene
+// ---------------------------------------------------------------------------
+
+pub struct Scene {
+    pub nodes: Vec<Object3D>
+    pub geometries: Vec<BufferGeometry>
+    pub materials: Vec<Material>
+    pub textures: Vec<Texture>
+    pub lights: Vec<Light>
+    pub background: Background
+    pub fog: Fog
+}
+
+pub fn Scene.new() -> Scene {
+    Scene {
+        nodes: Vec.new<Object3D>()
+        geometries: Vec.new<BufferGeometry>()
+        materials: Vec.new<Material>()
+        textures: Vec.new<Texture>()
+        lights: Vec.new<Light>()
+        background: .Solid(Color.from_hex(0x0f1117))
+        fog: .None
+    }
+}
+
+pub fn Scene.add_geometry(mut s: Scene, move g: BufferGeometry) -> u64 {
+    let id = s.geometries.len()
+    s.geometries.push(move g)
+    id
+}
+
+pub fn Scene.add_material(mut s: Scene, m: Material) -> u64 {
+    let id = s.materials.len()
+    s.materials.push(m)
+    id
+}
+
+pub fn Scene.add_texture(mut s: Scene, move t: Texture) -> u64 {
+    let id = s.textures.len()
+    s.textures.push(move t)
+    id
+}
+
+pub fn Scene.add_light(mut s: Scene, l: Light) -> u64 {
+    let id = s.lights.len()
+    s.lights.push(l)
+    id
+}
+
+pub fn Scene.add_group(mut s: Scene, name: str) -> u64 {
+    let id = s.nodes.len()
+    s.nodes.push(Object3D.new(id, name, .Group, .None, .None))
+    id
+}
+
+pub fn Scene.add_mesh(mut s: Scene, name: str, geom_id: u64, mat_id: u64) -> u64 {
+    let id = s.nodes.len()
+    s.nodes.push(Object3D.new(id, name, .Mesh, .Some(geom_id), .Some(mat_id)))
+    id
+}
+
+pub fn Scene.add_lines(mut s: Scene, name: str, geom_id: u64, mat_id: u64) -> u64 {
+    let id = s.nodes.len()
+    let obj = Object3D.new(id, name, .LineSegments, .Some(geom_id), .Some(mat_id))
+    obj.cast_shadow = false
+    obj.receive_shadow = false
+    s.nodes.push(move obj)
+    id
+}
+
+pub fn Scene.add_points(mut s: Scene, name: str, geom_id: u64, mat_id: u64) -> u64 {
+    let id = s.nodes.len()
+    let obj = Object3D.new(id, name, .Points, .Some(geom_id), .Some(mat_id))
+    obj.cast_shadow = false
+    obj.receive_shadow = false
+    s.nodes.push(move obj)
+    id
+}
+
+pub fn Scene.set_parent(mut s: Scene, child_id: u64, parent_id: u64) {
+    if child_id >= s.nodes.len() || parent_id >= s.nodes.len() || child_id == parent_id { return }
+    s.nodes[child_id].parent = parent_id
+    s.nodes[parent_id].children.push(child_id)
+}
+
+pub fn Scene.find_by_name(s: Scene, name: str) -> Option<u64> {
+    for i in 0u64..s.nodes.len() {
+        if s.nodes[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Propagates local transforms recursively from root nodes to all descendants.
+pub fn Scene.update_matrix_world(mut s: Scene) {
+    for i in 0u64..s.nodes.len() {
+        s.nodes[i].update_matrix()
+    }
+    let roots = Vec.new<u64>()
+    for i in 0u64..s.nodes.len() {
+        if s.nodes[i].parent == NO_PARENT {
+            roots.push(i)
+        }
+    }
+    // Iterative DFS stack (node_id, parent_world_matrix, parent_visible)
+    let stack = Vec.new<(u64, Mat4, bool)>()
+    for r in roots {
+        stack.push((r, Mat4.identity(), true))
+    }
+    let guard: u64 = 0
+    let limit = s.nodes.len() * 4 + 16
+    while stack.len() > 0 && guard < limit {
+        guard += 1
+        let item = stack.pop() catch { NotFound { .. } => break }
+        let (nid, pm, pvis) = item
+        let mw = pm.mul(s.nodes[nid].matrix)
+        s.nodes[nid].matrix_world = mw
+        let vis = pvis && s.nodes[nid].visible
+        let child_count = s.nodes[nid].children.len()
+        for c in 0u64..child_count {
+            let cid = s.nodes[nid].children[c]
+            stack.push((cid, mw, vis))
+        }
+    }
+}
+
+pub fn Scene.is_effectively_visible(s: Scene, node_id: u64) -> bool {
+    let cur = node_id
+    let steps: u64 = 0
+    while cur != NO_PARENT && cur < s.nodes.len() && steps < 64 {
+        if !s.nodes[cur].visible { return false }
+        cur = s.nodes[cur].parent
+        steps += 1
+    }
+    true
+}
+
+pub struct SceneStats {
+    pub nodes: u64
+    pub meshes: u64
+    pub lights: u64
+    pub geometries: u64
+    pub materials: u64
+    pub textures: u64
+    pub vertices: u64
+    pub triangles: u64
+    pub bounds: Box3
+}
+
+pub fn Scene.stats(s: Scene) -> SceneStats {
+    let meshes: u64 = 0
+    let verts: u64 = 0
+    let tris: u64 = 0
+    let bounds = Box3.empty()
+    for i in 0u64..s.nodes.len() {
+        let o = s.nodes[i]
+        if o.kind is .Mesh {
+            meshes += 1
+            if o.geometry is .Some(gid) {
+                if gid < s.geometries.len() {
+                    verts += s.geometries[gid].vertex_count()
+                    tris += s.geometries[gid].triangle_count()
+                    let wb = s.geometries[gid].bounding_box.apply_mat4(o.matrix_world)
+                    bounds = bounds.union(wb)
+                }
+            }
+        }
+    }
+    SceneStats {
+        nodes: s.nodes.len()
+        meshes
+        lights: s.lights.len()
+        geometries: s.geometries.len()
+        materials: s.materials.len()
+        textures: s.textures.len()
+        vertices: verts
+        triangles: tris
+        bounds
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Camera (Perspective & Orthographic) & OrbitControls
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum CameraKind {
+    Perspective
+    Orthographic
+}
+
+@derive(Copy)
+pub struct Camera {
+    pub kind: CameraKind
+    pub position: Vec3
+    pub target: Vec3
+    pub up: Vec3
+    pub fov: f64
+    pub aspect: f64
+    pub near: f64
+    pub far: f64
+    pub ortho_size: f64
+}
+
+pub fn Camera.perspective(fov: f64, aspect: f64, near: f64, far: f64) -> Camera {
+    Camera {
+        kind: .Perspective
+        position: Vec3.new(0.0, 2.0, 6.0)
+        target: Vec3.zero()
+        up: Vec3.unit_y()
+        fov
+        aspect
+        near
+        far
+        ortho_size: 5.0
+    }
+}
+
+pub fn Camera.orthographic(ortho_size: f64, aspect: f64, near: f64, far: f64) -> Camera {
+    Camera {
+        kind: .Orthographic
+        position: Vec3.new(0.0, 2.0, 6.0)
+        target: Vec3.zero()
+        up: Vec3.unit_y()
+        fov: 50.0
+        aspect
+        near
+        far
+        ortho_size
+    }
+}
+
+pub fn Camera.view_matrix(c: Camera) -> Mat4 {
+    Mat4.look_at_view(c.position, c.target, c.up)
+}
+
+pub fn Camera.projection_matrix(c: Camera) -> Mat4 {
+    match c.kind {
+        .Perspective => Mat4.make_perspective(c.fov, c.aspect, c.near, c.far)
+        .Orthographic => {
+            let hh = c.ortho_size * 0.5
+            let hw = hh * c.aspect
+            Mat4.make_orthographic(0.0 - hw, hw, hh, 0.0 - hh, c.near, c.far)
+        }
+    }
+}
+
+pub fn Camera.view_projection_matrix(c: Camera) -> Mat4 {
+    c.projection_matrix().mul(c.view_matrix())
+}
+
+pub fn Camera.frustum(c: Camera) -> Frustum {
+    Frustum.from_projection_matrix(c.view_projection_matrix())
+}
+
+/// Unprojects normalized device coordinates (ndc_x, ndc_y in [-1, 1]) into a world-space Ray.
+pub fn Camera.unproject_ray(c: Camera, ndc_x: f64, ndc_y: f64) -> Ray {
+    let inv_vp = c.view_projection_matrix().invert()
+    let p_near = Vec3.new(ndc_x, ndc_y, -1.0).apply_mat4(inv_vp)
+    let p_far = Vec3.new(ndc_x, ndc_y, 1.0).apply_mat4(inv_vp)
+    match c.kind {
+        .Perspective => Ray.new(c.position, p_far.sub(c.position))
+        .Orthographic => Ray.new(p_near, p_far.sub(p_near))
+    }
+}
+
+@derive(Copy)
+pub struct OrbitControls {
+    pub target: Vec3
+    pub radius: f64
+    pub theta: f64
+    pub phi: f64
+    pub min_radius: f64
+    pub max_radius: f64
+}
+
+pub fn OrbitControls.from_camera(c: Camera) -> OrbitControls {
+    let sp = Spherical.from_vec3(c.position.sub(c.target))
+    OrbitControls {
+        target: c.target
+        radius: if sp.radius < 0.1 { 5.0 } else { sp.radius }
+        theta: sp.theta
+        phi: clamp_f64(sp.phi, 0.05, PI - 0.05)
+        min_radius: 0.25
+        max_radius: 200.0
+    }
+}
+
+pub fn OrbitControls.orbit(mut oc: OrbitControls, d_theta: f64, d_phi: f64) {
+    oc.theta += d_theta
+    oc.phi = clamp_f64(oc.phi + d_phi, 0.05, PI - 0.05)
+}
+
+pub fn OrbitControls.zoom(mut oc: OrbitControls, factor: f64) {
+    if factor > 0.0 {
+        oc.radius = clamp_f64(oc.radius * factor, oc.min_radius, oc.max_radius)
+    }
+}
+
+pub fn OrbitControls.apply_to(oc: OrbitControls, mut c: Camera) {
+    let off = Spherical { radius: oc.radius, phi: oc.phi, theta: oc.theta }.to_vec3()
+    c.target = oc.target
+    c.position = oc.target.add(off)
+}
+
+// ---------------------------------------------------------------------------
+// Raycaster (exact Three.js Raycaster)
+// ---------------------------------------------------------------------------
+
+pub struct Intersection {
+    pub distance: f64
+    pub point: Vec3
+    pub normal: Vec3
+    pub uv: Vec2
+    pub object_id: u64
+    pub object_name: str
+    pub face_index: u64
+}
+
+pub fn raycast_scene(s: Scene, ray: Ray) -> Vec<Intersection> {
+    let hits = Vec.new<Intersection>()
+    for nid in 0u64..s.nodes.len() {
+        let obj = s.nodes[nid]
+        if !(obj.kind is .Mesh) || !s.is_effectively_visible(nid) { continue }
+        let .Some(gid) = obj.geometry else { continue }
+        let .Some(mid) = obj.material else { continue }
+        if gid >= s.geometries.len() || mid >= s.materials.len() { continue }
+        let g = s.geometries[gid]
+        let mat = s.materials[mid]
+        let ws = g.bounding_sphere.apply_mat4(obj.matrix_world)
+        if ray.intersect_sphere(ws) is .None { continue }
+
+        let cull = mat.side is .FrontSide
+        let mw = obj.matrix_world
+        let nm = Mat3.normal_matrix(mw)
+        let tri_count = g.triangle_count()
+        let indexed = g.indices.len() > 0
+        let has_uv = g.uvs.len() == g.positions.len()
+        let has_n = g.normals.len() == g.positions.len()
+        for t in 0u64..tri_count {
+            let i0 = if indexed { g.indices[t * 3] } else { t * 3 }
+            let i1 = if indexed { g.indices[t * 3 + 1] } else { t * 3 + 1 }
+            let i2 = if indexed { g.indices[t * 3 + 2] } else { t * 3 + 2 }
+            let p0 = g.positions[i0].apply_mat4(mw)
+            let p1 = g.positions[i1].apply_mat4(mw)
+            let p2 = g.positions[i2].apply_mat4(mw)
+            let res = if mat.side is .BackSide {
+                ray.intersect_triangle(p0, p2, p1, true)
+            } else {
+                ray.intersect_triangle(p0, p1, p2, cull)
+            }
+            if res is .Some((dist, u, v)) {
+                let w0 = 1.0 - u - v
+                let pt = ray.at(dist)
+                let nor = if has_n {
+                    let n0 = g.normals[i0].apply_mat3(nm)
+                    let n1 = g.normals[i1].apply_mat3(nm)
+                    let n2 = g.normals[i2].apply_mat3(nm)
+                    n0.scale(w0).add(n1.scale(u)).add(n2.scale(v)).normalize()
+                } else {
+                    p1.sub(p0).cross(p2.sub(p0)).normalize()
+                }
+                let uv = if has_uv {
+                    g.uvs[i0].scale(w0).add(g.uvs[i1].scale(u)).add(g.uvs[i2].scale(v))
+                } else {
+                    Vec2.zero()
+                }
+                hits.push(Intersection {
+                    distance: dist
+                    point: pt
+                    normal: nor
+                    uv
+                    object_id: obj.id
+                    object_name: obj.name.clone()
+                    face_index: t
+                })
+            }
+        }
+    }
+    hits.sort_by { a, b =>
+        if a.distance < b.distance { std.Ordering.Less }
+        else if a.distance > b.distance { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+    hits
+}
+
+pub fn raycast_camera(s: Scene, cam: Camera, ndc_x: f64, ndc_y: f64) -> Vec<Intersection> {
+    raycast_scene(s, cam.unproject_ray(ndc_x, ndc_y))
+}
+
+// ---------------------------------------------------------------------------
+// Standards-Compliant glTF 2.0 JSON Exporter (with embedded base64 buffer)
+// ---------------------------------------------------------------------------
+
+priv fn push_f32_le(mut out: std.bytes.Bytes, v: f64) {
+    out.push_u32_le(v.to_f32().to_bits())
+}
+
+priv fn pad4(mut out: std.bytes.Bytes) {
+    while out.len() % 4 != 0 { out.push_byte(0u8) }
+}
+
+priv fn json_esc(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(s) {
+        if c == '"' { b.push_str("\\\"") }
+        else if c == '\\' { b.push_str("\\\\") }
+        else if c == '\n' { b.push_str("\\n") }
+        else { b.push_byte(c) }
+    }
+    b.into_str_lossy()
+}
+
+/// Exports the entire Scene (meshes, PBR materials, transform hierarchy) to glTF 2.0 JSON.
+pub fn export_gltf(s: Scene) -> str {
+    let bin = std.bytes.Bytes.new()
+    let bv_json = Vec.new<str>()
+    let acc_json = Vec.new<str>()
+    let mesh_json = Vec.new<str>()
+    let node_mesh = Vec.filled<i64>(s.nodes.len(), -1i64)
+
+    for nid in 0u64..s.nodes.len() {
+        let obj = s.nodes[nid]
+        if !(obj.kind is .Mesh) { continue }
+        let .Some(gid) = obj.geometry else { continue }
+        let .Some(mid) = obj.material else { continue }
+        if gid >= s.geometries.len() || mid >= s.materials.len() { continue }
+        let g = s.geometries[gid]
+        let nverts = g.positions.len()
+        if nverts == 0 { continue }
+
+        // Positions
+        pad4(mut bin)
+        let pos_off = bin.len()
+        let bmin = Vec3.splat(std.f64.INFINITY)
+        let bmax = Vec3.splat(0.0 - std.f64.INFINITY)
+        for p in g.positions {
+            bmin = bmin.min(p)
+            bmax = bmax.max(p)
+            push_f32_le(mut bin, p.x)
+            push_f32_le(mut bin, p.y)
+            push_f32_le(mut bin, p.z)
+        }
+        let pos_len = bin.len() - pos_off
+        let pos_bv = bv_json.len()
+        bv_json.push("{\"buffer\":0,\"byteOffset\":$pos_off,\"byteLength\":$pos_len,\"target\":34962}")
+        let pos_acc = acc_json.len()
+        acc_json.push("{\"bufferView\":$pos_bv,\"componentType\":5126,\"count\":$nverts,\"type\":\"VEC3\",\"min\":[${bmin.x},${bmin.y},${bmin.z}],\"max\":[${bmax.x},${bmax.y},${bmax.z}]}")
+
+        // Normals
+        let norm_acc_opt: i64 = -1
+        if g.normals.len() == nverts {
+            pad4(mut bin)
+            let n_off = bin.len()
+            for n in g.normals {
+                push_f32_le(mut bin, n.x)
+                push_f32_le(mut bin, n.y)
+                push_f32_le(mut bin, n.z)
+            }
+            let n_len = bin.len() - n_off
+            let n_bv = bv_json.len()
+            bv_json.push("{\"buffer\":0,\"byteOffset\":$n_off,\"byteLength\":$n_len,\"target\":34962}")
+            norm_acc_opt = acc_json.len().to_i64()
+            acc_json.push("{\"bufferView\":$n_bv,\"componentType\":5126,\"count\":$nverts,\"type\":\"VEC3\"}")
+        }
+
+        // Indices
+        let idx_acc_opt: i64 = -1
+        if g.indices.len() > 0 {
+            pad4(mut bin)
+            let i_off = bin.len()
+            for idx in g.indices {
+                bin.push_u32_le(idx.to_u32())
+            }
+            let i_len = bin.len() - i_off
+            let i_bv = bv_json.len()
+            bv_json.push("{\"buffer\":0,\"byteOffset\":$i_off,\"byteLength\":$i_len,\"target\":34963}")
+            idx_acc_opt = acc_json.len().to_i64()
+            acc_json.push("{\"bufferView\":$i_bv,\"componentType\":5125,\"count\":${g.indices.len()},\"type\":\"SCALAR\"}")
+        }
+
+        let attrs = if norm_acc_opt >= 0 {
+            "{\"POSITION\":$pos_acc,\"NORMAL\":$norm_acc_opt}"
+        } else {
+            "{\"POSITION\":$pos_acc}"
+        }
+        let idx_part = if idx_acc_opt >= 0 { ",\"indices\":$idx_acc_opt" } else { "" }
+        let mesh_idx = mesh_json.len()
+        node_mesh[nid] = mesh_idx.to_i64()
+        let esc_name = json_esc(obj.name)
+        mesh_json.push("{\"name\":\"$esc_name\",\"primitives\":[{\"attributes\":$attrs$idx_part,\"material\":$mid}]}")
+    }
+
+    // Materials
+    let mat_json = Vec.new<str>()
+    for m in s.materials {
+        let cr = clamp01(m.color.r)
+        let cg = clamp01(m.color.g)
+        let cb = clamp01(m.color.b)
+        let ca = clamp01(m.opacity)
+        let ds = if m.side is .DoubleSide { "true" } else { "false" }
+        let alpha_mode = if m.transparent || m.opacity < 0.999 { ",\"alphaMode\":\"BLEND\"" } else { "" }
+        mat_json.push("{\"pbrMetallicRoughness\":{\"baseColorFactor\":[$cr,$cg,$cb,$ca],\"metallicFactor\":${m.metalness},\"roughnessFactor\":${m.roughness}},\"doubleSided\":$ds$alpha_mode}")
+    }
+
+    // Nodes & scene roots
+    let node_json = Vec.new<str>()
+    let roots = Vec.new<str>()
+    for nid in 0u64..s.nodes.len() {
+        let o = s.nodes[nid]
+        if o.parent == NO_PARENT { roots.push("$nid") }
+        let q = if o.use_quaternion { o.quaternion } else { Quat.from_euler(o.rotation) }
+        let parts = Vec.new<str>()
+        let esc = json_esc(o.name)
+        parts.push("\"name\":\"$esc\"")
+        parts.push("\"translation\":[${o.position.x},${o.position.y},${o.position.z}]")
+        parts.push("\"rotation\":[${q.x},${q.y},${q.z},${q.w}]")
+        parts.push("\"scale\":[${o.scale.x},${o.scale.y},${o.scale.z}]")
+        if node_mesh[nid] >= 0 {
+            parts.push("\"mesh\":${node_mesh[nid]}")
+        }
+        if o.children.len() > 0 {
+            let cs = Vec.new<str>()
+            for c in o.children { cs.push("$c") }
+            let joined_c = std.text.join(cs, ",")
+            parts.push("\"children\":[$joined_c]")
+        }
+        let body = std.text.join(parts, ",")
+        node_json.push("{$body}")
+    }
+
+    let bin_len = bin.len()
+    let b64 = std.enc.base64_str(bin.view_of(), std.enc.Base64.Standard)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n  \"asset\":{\"version\":\"2.0\",\"generator\":\"Blood ThreeJS (bthree)\"},\n")
+    out.push_str("  \"scene\":0,\n")
+    let roots_s = std.text.join(roots, ",")
+    out.push_str("  \"scenes\":[{\"nodes\":[$roots_s]}],\n")
+    let nodes_s = std.text.join(node_json, ",\n    ")
+    out.push_str("  \"nodes\":[\n    $nodes_s\n  ],\n")
+    let meshes_s = std.text.join(mesh_json, ",\n    ")
+    out.push_str("  \"meshes\":[\n    $meshes_s\n  ],\n")
+    let mats_s = std.text.join(mat_json, ",\n    ")
+    out.push_str("  \"materials\":[\n    $mats_s\n  ],\n")
+    let acc_s = std.text.join(acc_json, ",\n    ")
+    out.push_str("  \"accessors\":[\n    $acc_s\n  ],\n")
+    let bv_s = std.text.join(bv_json, ",\n    ")
+    out.push_str("  \"bufferViews\":[\n    $bv_s\n  ],\n")
+    out.push_str("  \"buffers\":[{\"byteLength\":$bin_len,\"uri\":\"data:application/octet-stream;base64,$b64\"}]\n}\n")
+    out.into_str_lossy()
+}

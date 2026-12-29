@@ -1,0 +1,76 @@
+/// Pure-stdlib PNG (RGBA8 with Sub filter + zlib deflate + CRC32) and PPM encoders.
+namespace bthree
+
+priv fn push_png_chunk(mut out: std.bytes.Bytes, tag: [u8; 4], payload: [u8]) {
+    out.push_u32_be(payload.len().to_u32())
+    let crc_start = out.len()
+    out.push_bytes(tag)
+    out.push_bytes(payload)
+    let crc = std.hash.crc32(out.view_range(crc_start, out.len()))
+    out.push_u32_be(crc)
+}
+
+/// Encodes an RGBA8 framebuffer (`width * height * 4` bytes) into a standards-compliant PNG file.
+pub fn encode_png(width: u64, height: u64, rgba: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    // 8-byte PNG signature
+    let sig: [u8; 8] = [137u8, 80, 78, 71, 13, 10, 26, 10]
+    out.push_bytes(sig)
+
+    // IHDR chunk (13 bytes): width, height, bit_depth=8, color_type=6 (RGBA), comp=0, filter=0, interlace=0
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    ihdr.push_u32_be(width.to_u32())
+    ihdr.push_u32_be(height.to_u32())
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(6u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    let ihdr_tag: [u8; 4] = ['I', 'H', 'D', 'R']
+    push_png_chunk(mut out, ihdr_tag, ihdr.view_of())
+
+    // Build filtered scanlines using PNG Sub filter (type 1, bpp=4) for compact gradients & solid fills
+    let row_bytes = width * 4
+    let raw = std.bytes.Bytes.with_capacity(height * (row_bytes + 1))
+    for y in 0u64..height {
+        raw.push_byte(1u8) // Filter type 1: Sub
+        let base = y * row_bytes
+        for x in 0u64..row_bytes {
+            let cur = if base + x < rgba.len() { rgba[base + x] } else { 0u8 }
+            let left = if x >= 4 && base + x - 4 < rgba.len() { rgba[base + x - 4] } else { 0u8 }
+            let diff = cur.wrapping_sub(left)
+            raw.push_byte(diff)
+        }
+    }
+
+    let compressed = std.compress.deflate.deflate_zlib(raw.view_of())
+    let idat_tag: [u8; 4] = ['I', 'D', 'A', 'T']
+    push_png_chunk(mut out, idat_tag, compressed.view_of())
+
+    // IEND chunk
+    let iend_tag: [u8; 4] = ['I', 'E', 'N', 'D']
+    let empty: [u8; 0] = []
+    push_png_chunk(mut out, iend_tag, empty)
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes an RGBA8 framebuffer into binary P6 PPM (RGB8).
+pub fn encode_ppm(width: u64, height: u64, rgba: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32 + width * height * 3)
+    out.push_str("P6\n$width $height\n255\n")
+    let pixels = width * height
+    for i in 0u64..pixels {
+        let base = i * 4
+        if base + 2 < rgba.len() {
+            out.push_byte(rgba[base])
+            out.push_byte(rgba[base + 1])
+            out.push_byte(rgba[base + 2])
+        } else {
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+            out.push_byte(0u8)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

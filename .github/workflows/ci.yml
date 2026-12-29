@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-linux:
+    name: Blood check, lint, tests, native & WASM (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install clang-18, lld-18, and wasm-ld
+        run: sudo apt-get update -q && sudo apt-get install -qy --no-install-recommends clang-18 lld-18 lld
+      - name: Install SHA-256-verified Blood v0.0.25
+        run: |
+          set -eu
+          V=0.0.25
+          SHA=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
+          tmp=$(mktemp -d)
+          curl -fsSL -o "$tmp/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$V/blood-$V-linux-x86_64.tar.gz"
+          echo "$SHA  $tmp/blood.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.blood/toolchains/v$V"
+          tar -xzf "$tmp/blood.tar.gz" -C "$HOME/.blood/toolchains/v$V"
+          ln -sfn "toolchains/v$V" "$HOME/.blood/default"
+      - name: Blood check and lint
+        run: |
+          export BLOOD_TOOLCHAIN=local BLOOD_OFFLINE=1
+          "$HOME/.blood/default/blood" check
+          "$HOME/.blood/default/blood" lint
+      - name: Build native binary, run Blood unit tests, and build WASM + Studio
+        run: |
+          bash scripts/build.sh --to /tmp/bthree
+          bash scripts/build.sh --wasm /tmp/bthree.wasm
+          bash scripts/build.sh --viewer /tmp/blood-threejs-studio.html
+      - name: Run independent Python oracle and WASM parity tests
+        run: python3 tests/verify.py /tmp/bthree /tmp/bthree.wasm
+
+  test-macos:
+    name: Blood check, tests, and native build (macOS arm64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install SHA-256-verified Blood v0.0.25
+        run: |
+          set -eu
+          V=0.0.25
+          SHA=d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
+          tmp=$(mktemp -d)
+          curl -fsSL -o "$tmp/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$V/blood-$V-macos-arm64.tar.gz"
+          echo "$SHA  $tmp/blood.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$HOME/.blood/toolchains/v$V"
+          tar -xzf "$tmp/blood.tar.gz" -C "$HOME/.blood/toolchains/v$V"
+          ln -sfn "toolchains/v$V" "$HOME/.blood/default"
+      - name: Build and verify bthree
+        run: |
+          export MACOSX_DEPLOYMENT_TARGET=$(sw_vers -productVersion)
+          bash scripts/build.sh --to /tmp/bthree
+          python3 tests/verify.py /tmp/bthree

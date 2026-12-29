@@ -1,0 +1,8 @@
+.blood/
+dist/
+bthree
+bthree.exe
+*.wasm
+__pycache__/
+*.pyc
+.DS_Store

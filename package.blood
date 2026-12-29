@@ -1,0 +1,9 @@
+// Blood ThreeJS (bthree): a pure-Blood 3D engine inspired by Three.js.
+// Compiler-enforced safety lock: no .Net, no .Process, no FFI.
+Package {
+    name: "bthree"
+    entry: "bthree.main"
+    toolchain: "0.0.25"
+    caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
+    test_caps: [.Scheduler]
+}

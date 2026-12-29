@@ -1,0 +1,978 @@
+/// Declarative Three.js-style JSON scene loader and 6 built-in showcase demos.
+namespace bthree
+
+pub struct SceneError {
+    pub why: str
+}
+
+pub struct LoadedScene {
+    pub title: str
+    pub scene: Scene
+    pub camera: Camera
+    pub config: RenderConfig
+}
+
+// ---------------------------------------------------------------------------
+// Built-in Showcase Demos (pure Blood, time-animated via t_sec)
+// ---------------------------------------------------------------------------
+
+pub fn demo_names() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("torusknot")
+    v.push("cornell")
+    v.push("solar")
+    v.push("materials")
+    v.push("primitives")
+    v.push("blood")
+    v
+}
+
+pub fn build_demo(name: str, aspect: f64, t_sec: f64) -> LoadedScene fails { SceneError } {
+    match name {
+        "torusknot" => demo_torusknot(aspect, t_sec)
+        "cornell" => demo_cornell(aspect, t_sec)
+        "solar" => demo_solar(aspect, t_sec)
+        "materials" => demo_materials(aspect, t_sec)
+        "primitives" => demo_primitives(aspect, t_sec)
+        "blood" => demo_blood(aspect, t_sec)
+        other => { fail SceneError { why: "unknown demo '$other' (available: torusknot, cornell, solar, materials, primitives, blood)" } }
+    }
+}
+
+priv fn demo_torusknot(aspect: f64, t: f64) -> LoadedScene {
+    let s = Scene.new()
+    s.background = .Gradient {
+        top: Color.from_hex(0x0b1020)
+        horizon: Color.from_hex(0x1f2940)
+        bottom: Color.from_hex(0x090b10)
+    }
+    s.fog = .Exp2 { color: Color.from_hex(0x151c2c), density: 0.032 }
+
+    // Textures
+    let chk = checker_texture(256, 12, Color.from_hex(0x2b3242), Color.from_hex(0x181c26))
+    chk.repeat = Vec2.new(3.0, 3.0)
+    let tex_floor = s.add_texture(move chk)
+
+    // Materials
+    let m_floor = Material.standard(Color.from_hex(0xffffff), 0.12, 0.55)
+    m_floor.map = .Some(tex_floor)
+    let mid_floor = s.add_material(m_floor)
+
+    let m_knot = Material.standard(Color.from_hex(0xe07a5f), 0.88, 0.22)
+    let mid_knot = s.add_material(m_knot)
+
+    let m_chrome = Material.standard(Color.from_hex(0xe8eef5), 0.96, 0.12)
+    let mid_chrome = s.add_material(m_chrome)
+
+    let m_glass = Material.standard(Color.from_hex(0x38bdf8), 0.10, 0.10)
+    m_glass.opacity = 0.58
+    m_glass.transparent = true
+    let mid_glass = s.add_material(m_glass)
+
+    let m_ruby = Material.standard(Color.from_hex(0xdc2626), 0.25, 0.28)
+    let mid_ruby = s.add_material(m_ruby)
+
+    // Geometries
+    let g_floor = plane_geometry(24.0, 24.0, 2, 2)
+    g_floor.rotate_x(0.0 - HALF_PI)
+    let gid_floor = s.add_geometry(move g_floor)
+    let gid_knot = s.add_geometry(torus_knot_geometry(1.05, 0.32, 96, 20, 2, 3))
+    let gid_sphere = s.add_geometry(sphere_geometry(0.45, 28, 18))
+    let gid_ico = s.add_geometry(icosahedron_geometry(0.55, 0))
+
+    // Objects
+    let floor = s.add_mesh("studio_floor", gid_floor, mid_floor)
+    s.nodes[floor].position = Vec3.new(0.0, -1.65, 0.0)
+    s.nodes[floor].cast_shadow = false
+
+    let knot = s.add_mesh("hero_torus_knot", gid_knot, mid_knot)
+    s.nodes[knot].position = Vec3.new(0.0, 0.15 + 0.12 * std.f64.sin(t * 1.6), 0.0)
+    s.nodes[knot].rotation = Euler.new(t * 0.45, t * 0.75 + 0.4, 0.15)
+
+    let orb1 = s.add_mesh("chrome_orb", gid_sphere, mid_chrome)
+    let a1 = t * 0.9 + 0.6
+    s.nodes[orb1].position = Vec3.new(std.f64.cos(a1) * 2.55, -0.65 + 0.25 * std.f64.sin(t * 2.1), std.f64.sin(a1) * 2.55)
+
+    let orb2 = s.add_mesh("glass_orb", gid_sphere, mid_glass)
+    let a2 = t * 0.9 + 2.7
+    s.nodes[orb2].position = Vec3.new(std.f64.cos(a2) * 2.35, -0.35 + 0.2 * std.f64.cos(t * 1.7), std.f64.sin(a2) * 2.35)
+
+    let gem = s.add_mesh("ruby_icosahedron", gid_ico, mid_ruby)
+    let a3 = t * 0.9 + 4.7
+    s.nodes[gem].position = Vec3.new(std.f64.cos(a3) * 2.45, -0.75, std.f64.sin(a3) * 2.45)
+    s.nodes[gem].rotation = Euler.new(t * 0.6, t * 1.1, 0.0)
+
+    // Lights
+    s.add_light(Light.hemisphere(Color.from_hex(0xcbd5e1), Color.from_hex(0x1e2430), 0.48))
+    let key = Light.directional(Color.from_hex(0xfff4e0), 2.3, Vec3.new(5.5, 8.5, 5.0), Vec3.zero())
+    key.cast_shadow = true
+    key.shadow_size = 5.5
+    key.shadow_res = 512
+    key.shadow_bias = 0.0025
+    s.add_light(key)
+    s.add_light(Light.point(Color.from_hex(0x60a5fa), 1.8, Vec3.new(-4.5, 2.5, -3.5), 18.0, 2.0))
+    s.add_light(Light.point(Color.from_hex(0xf43f5e), 1.2, Vec3.new(3.8, 1.0, -3.8), 16.0, 2.0))
+
+    s.update_matrix_world()
+    let cam = Camera.perspective(45.0, aspect, 0.1, 100.0)
+    cam.position = Vec3.new(0.0, 1.85, 6.2)
+    cam.target = Vec3.new(0.0, -0.15, 0.0)
+    LoadedScene { title: "Blood ThreeJS — PBR TorusKnot Studio", scene: move s, camera: cam, config: RenderConfig.default_with(800, 600) }
+}
+
+priv fn demo_cornell(aspect: f64, t: f64) -> LoadedScene {
+    let s = Scene.new()
+    s.background = .Solid(Color.from_hex(0x0c0d10))
+
+    let m_white = s.add_material(Material.standard(Color.from_hex(0xdcd8cf), 0.0, 0.85))
+    let m_red = s.add_material(Material.standard(Color.from_hex(0xb91c1c), 0.0, 0.82))
+    let m_green = s.add_material(Material.standard(Color.from_hex(0x15803d), 0.0, 0.82))
+    let m_gold = s.add_material(Material.standard(Color.from_hex(0xf5c542), 0.92, 0.18))
+    let m_ruby = s.add_material(Material.standard(Color.from_hex(0xef4444), 0.35, 0.22))
+    let m_lamp_mat = Material.basic(Color.from_hex(0xfffbeb))
+    let m_lamp = s.add_material(m_lamp_mat)
+
+    let g_wall = s.add_geometry(plane_geometry(5.0, 5.0, 1, 1))
+    let g_lamp = s.add_geometry(plane_geometry(1.5, 1.5, 1, 1))
+    let g_tall = s.add_geometry(box_geometry(1.35, 2.5, 1.35, 1, 1, 1))
+    let g_sphere = s.add_geometry(sphere_geometry(0.72, 32, 20))
+    let g_ico = s.add_geometry(icosahedron_geometry(0.62, 0))
+
+    // Floor, ceiling, back, left (red), right (green)
+    let fl = s.add_mesh("floor", g_wall, m_white)
+    s.nodes[fl].position = Vec3.new(0.0, -2.5, 0.0)
+    s.nodes[fl].rotation = Euler.new(0.0 - HALF_PI, 0.0, 0.0)
+    s.nodes[fl].cast_shadow = false
+
+    let cl = s.add_mesh("ceiling", g_wall, m_white)
+    s.nodes[cl].position = Vec3.new(0.0, 2.5, 0.0)
+    s.nodes[cl].rotation = Euler.new(HALF_PI, 0.0, 0.0)
+    s.nodes[cl].cast_shadow = false
+
+    let bk = s.add_mesh("back_wall", g_wall, m_white)
+    s.nodes[bk].position = Vec3.new(0.0, 0.0, -2.5)
+    s.nodes[bk].cast_shadow = false
+
+    let lw = s.add_mesh("left_red_wall", g_wall, m_red)
+    s.nodes[lw].position = Vec3.new(-2.5, 0.0, 0.0)
+    s.nodes[lw].rotation = Euler.new(0.0, HALF_PI, 0.0)
+    s.nodes[lw].cast_shadow = false
+
+    let rw = s.add_mesh("right_green_wall", g_wall, m_green)
+    s.nodes[rw].position = Vec3.new(2.5, 0.0, 0.0)
+    s.nodes[rw].rotation = Euler.new(0.0, 0.0 - HALF_PI, 0.0)
+    s.nodes[rw].cast_shadow = false
+
+    let lamp = s.add_mesh("ceiling_lamp", g_lamp, m_lamp)
+    s.nodes[lamp].position = Vec3.new(0.0, 2.47, 0.0)
+    s.nodes[lamp].rotation = Euler.new(HALF_PI, 0.0, 0.0)
+    s.nodes[lamp].cast_shadow = false
+
+    // Interior subjects
+    let tall = s.add_mesh("tall_box", g_tall, m_white)
+    s.nodes[tall].position = Vec3.new(-0.82, -1.25, -0.72)
+    s.nodes[tall].rotation = Euler.new(0.0, 0.34 + t * 0.25, 0.0)
+
+    let sp = s.add_mesh("gold_sphere", g_sphere, m_gold)
+    s.nodes[sp].position = Vec3.new(0.95, -1.78, 0.55)
+
+    let gem = s.add_mesh("ruby_gem", g_ico, m_ruby)
+    s.nodes[gem].position = Vec3.new(-0.82, 0.62 + 0.1 * std.f64.sin(t * 2.0), -0.72)
+    s.nodes[gem].rotation = Euler.new(t * 0.5, t * 0.8, 0.2)
+
+    // Lighting with bounce hints + directional shadow key
+    s.add_light(Light.ambient(Color.from_hex(0xdedbd2), 0.24))
+    let key = Light.directional(Color.from_hex(0xfff5e4), 1.9, Vec3.new(0.6, 5.0, 1.4), Vec3.new(0.0, -1.0, 0.0))
+    key.cast_shadow = true
+    key.shadow_size = 4.2
+    key.shadow_res = 512
+    key.shadow_bias = 0.003
+    s.add_light(key)
+    s.add_light(Light.point(Color.from_hex(0xffecd2), 1.5, Vec3.new(0.0, 2.1, 0.0), 10.0, 2.0))
+    s.add_light(Light.point(Color.from_hex(0xef4444), 0.45, Vec3.new(-2.1, -0.5, 0.0), 6.0, 2.0))
+    s.add_light(Light.point(Color.from_hex(0x22c55e), 0.45, Vec3.new(2.1, -0.5, 0.0), 6.0, 2.0))
+
+    s.update_matrix_world()
+    let cam = Camera.perspective(42.0, aspect, 0.1, 60.0)
+    cam.position = Vec3.new(0.0, 0.1, 7.6)
+    cam.target = Vec3.new(0.0, -0.1, 0.0)
+    LoadedScene { title: "Blood ThreeJS — Cornell Box", scene: move s, camera: cam, config: RenderConfig.default_with(800, 600) }
+}
+
+priv fn demo_solar(aspect: f64, t: f64) -> LoadedScene {
+    let s = Scene.new()
+    s.background = .Gradient {
+        top: Color.from_hex(0x03050c)
+        horizon: Color.from_hex(0x090f24)
+        bottom: Color.from_hex(0x020308)
+    }
+
+    let t_earth = s.add_texture(marble_texture(128, Color.from_hex(0x1d4ed8), Color.from_hex(0x22c55e)))
+    let t_saturn = s.add_texture(wood_texture(128, Color.from_hex(0xe7c98f), Color.from_hex(0xb68a52)))
+
+    let m_sun_v = Material.standard(Color.from_hex(0xffb703), 0.0, 0.6)
+    m_sun_v.emissive = Color.from_hex(0xff9f1c)
+    m_sun_v.emissive_intensity = 2.4
+    let m_sun = s.add_material(m_sun_v)
+
+    let m_earth_v = Material.standard(Color.from_hex(0xffffff), 0.08, 0.55)
+    m_earth_v.map = .Some(t_earth)
+    let m_earth = s.add_material(m_earth_v)
+
+    let m_moon = s.add_material(Material.standard(Color.from_hex(0xb8bec8), 0.05, 0.85))
+
+    let m_sat_v = Material.standard(Color.from_hex(0xffffff), 0.05, 0.65)
+    m_sat_v.map = .Some(t_saturn)
+    let m_sat = s.add_material(m_sat_v)
+
+    let m_ring_v = Material.standard(Color.from_hex(0xd9c29c), 0.15, 0.6)
+    m_ring_v.side = .DoubleSide
+    m_ring_v.opacity = 0.78
+    m_ring_v.transparent = true
+    let m_ring = s.add_material(m_ring_v)
+
+    let m_stars_v = Material.points(Color.from_hex(0xe2e8f0), 2.5)
+    m_stars_v.vertex_colors = true
+    let m_stars = s.add_material(m_stars_v)
+
+    let m_orbit = s.add_material(Material.line_basic(Color.from_hex(0x334155)))
+
+    let g_sun = s.add_geometry(sphere_geometry(1.15, 32, 20))
+    let g_earth = s.add_geometry(sphere_geometry(0.46, 26, 16))
+    let g_moon = s.add_geometry(sphere_geometry(0.15, 16, 12))
+    let g_sat = s.add_geometry(sphere_geometry(0.68, 28, 18))
+    let g_ring = ring_geometry(0.95, 1.55, 48)
+    g_ring.rotate_x(HALF_PI)
+    let gid_ring = s.add_geometry(move g_ring)
+
+    // Starfield points
+    let g_stars = BufferGeometry.new()
+    for i in 0u64..180 {
+        let h1 = std.hash.mix64(i * 13 + 7)
+        let h2 = std.hash.mix64(i * 29 + 19)
+        let h3 = std.hash.mix64(i * 47 + 31)
+        let theta = (h1 & 0xffffu64).to_f64() / 65535.0 * TAU
+        let z = (h2 & 0xffffu64).to_f64() / 65535.0 * 2.0 - 1.0
+        let r = 18.0 + (h3 & 0xfffu64).to_f64() / 4095.0 * 10.0
+        let sxy = std.f64.sqrt(std.f64.max(0.0, 1.0 - z * z))
+        g_stars.positions.push(Vec3.new(r * sxy * std.f64.cos(theta), r * z, r * sxy * std.f64.sin(theta)))
+        g_stars.normals.push(Vec3.unit_y())
+        g_stars.uvs.push(Vec2.zero())
+        let tint = if i % 5 == 0 { Color.from_hex(0x93c5fd) } else if i % 7 == 0 { Color.from_hex(0xfde68a) } else { Color.white() }
+        g_stars.colors.push(tint)
+    }
+    g_stars.compute_bounds()
+    let gid_stars = s.add_geometry(move g_stars)
+    s.add_points("starfield", gid_stars, m_stars)
+
+    // Orbit ring lines
+    let g_orb1 = orbit_circle_lines(3.0, 64)
+    let gid_orb1 = s.add_geometry(move g_orb1)
+    s.add_lines("earth_orbit_line", gid_orb1, m_orbit)
+    let g_orb2 = orbit_circle_lines(5.2, 72)
+    let gid_orb2 = s.add_geometry(move g_orb2)
+    s.add_lines("saturn_orbit_line", gid_orb2, m_orbit)
+
+    // Hierarchical Object3D solar system: Sun -> EarthPivot -> Earth -> MoonPivot -> Moon
+    let sun = s.add_mesh("sun", g_sun, m_sun)
+    s.nodes[sun].cast_shadow = false
+    s.nodes[sun].rotation = Euler.new(0.0, t * 0.25, 0.0)
+
+    let earth_pivot = s.add_group("earth_orbit")
+    s.nodes[earth_pivot].rotation = Euler.new(0.0, t * 0.65 + 0.5, 0.0)
+    s.set_parent(earth_pivot, sun)
+
+    let earth = s.add_mesh("earth", g_earth, m_earth)
+    s.nodes[earth].position = Vec3.new(3.0, 0.0, 0.0)
+    s.nodes[earth].rotation = Euler.new(0.0, t * 1.4, 0.41)
+    s.set_parent(earth, earth_pivot)
+
+    let moon_pivot = s.add_group("moon_orbit")
+    s.nodes[moon_pivot].rotation = Euler.new(0.12, t * 2.4 + 1.0, 0.0)
+    s.set_parent(moon_pivot, earth)
+
+    let moon = s.add_mesh("moon", g_moon, m_moon)
+    s.nodes[moon].position = Vec3.new(0.95, 0.0, 0.0)
+    s.set_parent(moon, moon_pivot)
+
+    let sat_pivot = s.add_group("saturn_orbit")
+    s.nodes[sat_pivot].rotation = Euler.new(0.0, t * 0.35 + 3.85, 0.0)
+    s.set_parent(sat_pivot, sun)
+
+    let saturn = s.add_mesh("saturn", g_sat, m_sat)
+    s.nodes[saturn].position = Vec3.new(5.0, 0.0, 0.0)
+    s.nodes[saturn].rotation = Euler.new(0.42, t * 0.6, 0.15)
+    s.set_parent(saturn, sat_pivot)
+
+    let sat_ring = s.add_mesh("saturn_ring", gid_ring, m_ring)
+    s.set_parent(sat_ring, saturn)
+
+    s.add_light(Light.ambient(Color.from_hex(0x3b4d71), 0.28))
+    s.add_light(Light.point(Color.from_hex(0xfff3d1), 5.5, Vec3.zero(), 32.0, 1.5))
+    s.add_light(Light.directional(Color.from_hex(0x93c5fd), 0.45, Vec3.new(-6.0, 5.0, 6.0), Vec3.zero()))
+
+    s.update_matrix_world()
+    let cam = Camera.perspective(46.0, aspect, 0.1, 120.0)
+    cam.position = Vec3.new(0.0, 5.5, 11.4)
+    cam.target = Vec3.zero()
+    LoadedScene { title: "Blood ThreeJS — Hierarchical Solar System", scene: move s, camera: cam, config: RenderConfig.default_with(800, 600) }
+}
+
+priv fn orbit_circle_lines(radius: f64, segs: u64) -> BufferGeometry {
+    let g = BufferGeometry.new()
+    for i in 0u64..segs {
+        let a0 = i.to_f64() / segs.to_f64() * TAU
+        let a1 = (i + 1).to_f64() / segs.to_f64() * TAU
+        let base = g.positions.len()
+        g.positions.push(Vec3.new(radius * std.f64.cos(a0), 0.0, radius * std.f64.sin(a0)))
+        g.positions.push(Vec3.new(radius * std.f64.cos(a1), 0.0, radius * std.f64.sin(a1)))
+        g.normals.push(Vec3.unit_y()); g.normals.push(Vec3.unit_y())
+        g.uvs.push(Vec2.zero()); g.uvs.push(Vec2.zero())
+        g.indices.push(base); g.indices.push(base + 1)
+    }
+    g.compute_bounds()
+    g
+}
+
+priv fn demo_materials(aspect: f64, t: f64) -> LoadedScene {
+    let s = Scene.new()
+    s.background = .Gradient {
+        top: Color.from_hex(0x111827)
+        horizon: Color.from_hex(0x1f2937)
+        bottom: Color.from_hex(0x0b0f19)
+    }
+
+    let g_sphere = s.add_geometry(sphere_geometry(0.58, 30, 20))
+    let g_box = s.add_geometry(box_geometry(1.0, 1.0, 1.0, 1, 1, 1))
+    let g_knot = s.add_geometry(torus_knot_geometry(0.42, 0.14, 64, 14, 2, 3))
+    let g_grid = s.add_geometry(grid_helper(12.0, 12, Color.from_hex(0x64748b), Color.from_hex(0x273244)))
+
+    let m_grid_v = Material.line_basic(Color.white())
+    m_grid_v.vertex_colors = true
+    let m_grid = s.add_material(m_grid_v)
+    let gr = s.add_lines("studio_grid", g_grid, m_grid)
+    s.nodes[gr].position = Vec3.new(0.0, -1.65, 0.0)
+
+    // Top row: PBR Metalness/Roughness sweep (4 spheres)
+    let metals: [f64; 4] = [0.0, 0.35, 0.75, 1.0]
+    let roughs: [f64; 4] = [0.75, 0.45, 0.25, 0.12]
+    let colors: [u64; 4] = [0xef4444, 0xf59e0b, 0x10b981, 0xf8fafc]
+    for i in 0u64..4 {
+        let mid = s.add_material(Material.standard(Color.from_hex(colors[i]), metals[i], roughs[i]))
+        let m = s.add_mesh("pbr_sphere_$i", g_sphere, mid)
+        s.nodes[m].position = Vec3.new(-2.4 + i.to_f64() * 1.6, 0.9, 0.0)
+    }
+
+    // Bottom row: Toon, Normal, Phong, Textured Brick
+    let m_toon = s.add_material(Material.toon(Color.from_hex(0x38bdf8), 4))
+    let o_toon = s.add_mesh("toon_sphere", g_sphere, m_toon)
+    s.nodes[o_toon].position = Vec3.new(-2.4, -0.75, 0.0)
+
+    let m_norm = s.add_material(Material.normal())
+    let o_norm = s.add_mesh("normal_knot", g_knot, m_norm)
+    s.nodes[o_norm].position = Vec3.new(-0.8, -0.75, 0.0)
+    s.nodes[o_norm].rotation = Euler.new(t * 0.6, t * 0.9, 0.0)
+
+    let m_phong = s.add_material(Material.phong(Color.from_hex(0xa855f7), 64.0))
+    let o_phong = s.add_mesh("phong_sphere", g_sphere, m_phong)
+    s.nodes[o_phong].position = Vec3.new(0.8, -0.75, 0.0)
+
+    let tex_brick = s.add_texture(brick_texture(128, Color.from_hex(0xb45309), Color.from_hex(0xcbd5e1)))
+    let mb = Material.standard(Color.white(), 0.0, 0.75)
+    mb.map = .Some(tex_brick)
+    let m_brick = s.add_material(mb)
+    let o_brick = s.add_mesh("brick_cube", g_box, m_brick)
+    s.nodes[o_brick].position = Vec3.new(2.4, -0.75, 0.0)
+    s.nodes[o_brick].rotation = Euler.new(0.3, 0.6 + t * 0.5, 0.0)
+
+    s.add_light(Light.hemisphere(Color.from_hex(0xe2e8f0), Color.from_hex(0x1e293b), 0.52))
+    let key = Light.directional(Color.from_hex(0xfff7ed), 2.2, Vec3.new(4.0, 6.0, 5.0), Vec3.zero())
+    key.cast_shadow = true
+    key.shadow_size = 5.5
+    s.add_light(key)
+    s.add_light(Light.point(Color.from_hex(0x60a5fa), 1.4, Vec3.new(-4.0, 2.0, 3.0), 16.0, 2.0))
+
+    s.update_matrix_world()
+    let cam = Camera.perspective(42.0, aspect, 0.1, 80.0)
+    cam.position = Vec3.new(0.0, 0.65, 7.6)
+    cam.target = Vec3.new(0.0, 0.0, 0.0)
+    LoadedScene { title: "Blood ThreeJS — Material Gallery", scene: move s, camera: cam, config: RenderConfig.default_with(800, 600) }
+}
+
+priv fn demo_primitives(aspect: f64, t: f64) -> LoadedScene {
+    let s = Scene.new()
+    s.background = .Gradient {
+        top: Color.from_hex(0x0f172a)
+        horizon: Color.from_hex(0x1e293b)
+        bottom: Color.from_hex(0x090d16)
+    }
+
+    let g_grid = s.add_geometry(grid_helper(14.0, 14, Color.from_hex(0x94a3b8), Color.from_hex(0x334155)))
+    let g_axes = s.add_geometry(axes_helper(2.2))
+    let m_vc = Material.line_basic(Color.white())
+    m_vc.vertex_colors = true
+    let mid_vc = s.add_material(m_vc)
+    let gr = s.add_lines("grid", g_grid, mid_vc)
+    s.nodes[gr].position = Vec3.new(0.0, -1.2, 0.0)
+    let ax = s.add_lines("axes", g_axes, mid_vc)
+    s.nodes[ax].position = Vec3.new(0.0, -1.19, 0.0)
+
+    let g_floor = plane_geometry(14.0, 14.0, 1, 1)
+    g_floor.rotate_x(0.0 - HALF_PI)
+    let gid_fl = s.add_geometry(move g_floor)
+    let mid_fl = s.add_material(Material.standard(Color.from_hex(0x1e293b), 0.05, 0.85))
+    let fl = s.add_mesh("floor", gid_fl, mid_fl)
+    s.nodes[fl].position = Vec3.new(0.0, -1.21, 0.0)
+    s.nodes[fl].cast_shadow = false
+
+    let g0 = s.add_geometry(box_geometry(1.0, 1.0, 1.0, 1, 1, 1))
+    let g1 = s.add_geometry(sphere_geometry(0.6, 26, 16))
+    let g2 = s.add_geometry(cylinder_geometry(0.42, 0.42, 1.2, 24, 1, false))
+    let g3 = s.add_geometry(cone_geometry(0.55, 1.25, 24, 1, false))
+    let g4 = s.add_geometry(torus_geometry(0.48, 0.18, 16, 36, TAU))
+    let g5 = s.add_geometry(tetrahedron_geometry(0.68, 0))
+    let g6 = s.add_geometry(octahedron_geometry(0.65, 0))
+    let g7 = s.add_geometry(dodecahedron_geometry(0.62, 0))
+
+    let gids: [u64; 8] = [g0, g1, g2, g3, g4, g5, g6, g7]
+    let names: [str; 8] = ["box", "sphere", "cylinder", "cone", "torus", "tetrahedron", "octahedron", "dodecahedron"]
+    let cols: [u64; 8] = [0xef4444, 0xf97316, 0xeab308, 0x22c55e, 0x06b6d4, 0x3b82f6, 0x8b5cf6, 0xec4899]
+
+    for i in 0u64..8 {
+        let mid = s.add_material(Material.standard(Color.from_hex(cols[i]), 0.35, 0.32))
+        let nid = s.add_mesh(names[i], gids[i], mid)
+        let row = i / 4
+        let col = i % 4
+        s.nodes[nid].position = Vec3.new(-2.7 + col.to_f64() * 1.8, -0.35, -1.2 + row.to_f64() * 2.4)
+        s.nodes[nid].rotation = Euler.new(t * 0.4 + i.to_f64() * 0.2, t * 0.7 + i.to_f64() * 0.4, 0.0)
+    }
+
+    s.add_light(Light.hemisphere(Color.from_hex(0xf1f5f9), Color.from_hex(0x1e293b), 0.55))
+    let key = Light.directional(Color.from_hex(0xffffff), 2.1, Vec3.new(5.0, 9.0, 6.0), Vec3.zero())
+    key.cast_shadow = true
+    key.shadow_size = 6.5
+    s.add_light(key)
+
+    s.update_matrix_world()
+    let cam = Camera.perspective(45.0, aspect, 0.1, 100.0)
+    cam.position = Vec3.new(0.0, 3.6, 8.2)
+    cam.target = Vec3.new(0.0, -0.4, 0.0)
+    LoadedScene { title: "Blood ThreeJS — Geometry Primitives", scene: move s, camera: cam, config: RenderConfig.default_with(800, 600) }
+}
+
+priv fn demo_blood(aspect: f64, t: f64) -> LoadedScene {
+    let s = Scene.new()
+    s.background = .Gradient {
+        top: Color.from_hex(0x0b0507)
+        horizon: Color.from_hex(0x240910)
+        bottom: Color.from_hex(0x070405)
+    }
+    s.fog = .Exp2 { color: Color.from_hex(0x15060a), density: 0.036 }
+
+    let g_grid = s.add_geometry(grid_helper(20.0, 20, Color.from_hex(0x7f1d1d), Color.from_hex(0x2a1015)))
+    let m_grid_v = Material.line_basic(Color.white())
+    m_grid_v.vertex_colors = true
+    let m_grid = s.add_material(m_grid_v)
+    let gr = s.add_lines("stage_grid", g_grid, m_grid)
+    s.nodes[gr].position = Vec3.new(0.0, -1.75, 0.0)
+
+    let g_floor = plane_geometry(22.0, 22.0, 1, 1)
+    g_floor.rotate_x(0.0 - HALF_PI)
+    let gid_fl = s.add_geometry(move g_floor)
+    let m_fl = s.add_material(Material.standard(Color.from_hex(0x14090c), 0.2, 0.65))
+    let fl = s.add_mesh("stage_floor", gid_fl, m_fl)
+    s.nodes[fl].position = Vec3.new(0.0, -1.76, 0.0)
+    s.nodes[fl].cast_shadow = false
+
+    let m_core_v = Material.standard(Color.from_hex(0xdc2626), 0.45, 0.16)
+    m_core_v.emissive = Color.from_hex(0x991b1b)
+    m_core_v.emissive_intensity = 0.65
+    let m_core = s.add_material(m_core_v)
+
+    let m_cage = s.add_material(Material.standard(Color.from_hex(0xe2e8f0), 0.94, 0.18))
+    let m_ring = s.add_material(Material.standard(Color.from_hex(0xd97706), 0.92, 0.20))
+
+    let g_core = s.add_geometry(icosahedron_geometry(0.85, 0))
+    let g_knot = s.add_geometry(torus_knot_geometry(1.18, 0.14, 96, 16, 3, 2))
+    let g_torus = s.add_geometry(torus_geometry(2.05, 0.045, 12, 64, TAU))
+
+    let core = s.add_mesh("crimson_core", g_core, m_core)
+    s.nodes[core].position = Vec3.new(0.0, 0.1 + 0.1 * std.f64.sin(t * 2.0), 0.0)
+    s.nodes[core].rotation = Euler.new(t * 0.5, t * 0.85, 0.2)
+
+    let cage = s.add_mesh("chrome_knot", g_knot, m_cage)
+    s.nodes[cage].position = Vec3.new(0.0, 0.1, 0.0)
+    s.nodes[cage].rotation = Euler.new(0.0 - t * 0.35, t * 0.55, 0.3)
+
+    let r1 = s.add_mesh("gold_ring_outer", g_torus, m_ring)
+    s.nodes[r1].position = Vec3.new(0.0, 0.1, 0.0)
+    s.nodes[r1].rotation = Euler.new(1.15 + t * 0.4, t * 0.3, 0.0)
+
+    let r2 = s.add_mesh("gold_ring_inner", g_torus, m_ring)
+    s.nodes[r2].position = Vec3.new(0.0, 0.1, 0.0)
+    s.nodes[r2].scale = Vec3.splat(0.86)
+    s.nodes[r2].rotation = Euler.new(-0.9 - t * 0.3, 0.7 - t * 0.5, 0.4)
+
+    s.add_light(Light.hemisphere(Color.from_hex(0xfecdd3), Color.from_hex(0x1f0a10), 0.42))
+    let key = Light.directional(Color.from_hex(0xfff1f2), 2.4, Vec3.new(5.0, 8.0, 5.5), Vec3.zero())
+    key.cast_shadow = true
+    key.shadow_size = 5.5
+    key.shadow_res = 512
+    s.add_light(key)
+    s.add_light(Light.point(Color.from_hex(0xf43f5e), 2.5, Vec3.new(-3.5, 1.5, 2.5), 14.0, 2.0))
+    s.add_light(Light.point(Color.from_hex(0xfbbf24), 1.8, Vec3.new(3.8, 0.8, -2.5), 14.0, 2.0))
+
+    s.update_matrix_world()
+    let cam = Camera.perspective(45.0, aspect, 0.1, 100.0)
+    cam.position = Vec3.new(0.0, 1.7, 6.2)
+    cam.target = Vec3.new(0.0, -0.05, 0.0)
+    LoadedScene { title: "Blood ThreeJS — BloodBag Emblem", scene: move s, camera: cam, config: RenderConfig.default_with(800, 600) }
+}
+
+// ---------------------------------------------------------------------------
+// Declarative Three.js JSON Scene Parser (100% pure, works natively & in WASM)
+// ---------------------------------------------------------------------------
+
+priv fn read_vec3(c: std.json.Cursor, fallback: Vec3) -> Vec3 {
+    let cur = c
+    let v = Vec.new<f64>()
+    while true {
+        let next = cur.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(el) = next else { break }
+        let n = el.as_f64() catch { std.json.Bad { .. } => 0.0 }
+        v.push(n)
+    }
+    if v.len() >= 3 { Vec3.new(v[0], v[1], v[2]) } else { fallback }
+}
+
+priv fn read_vec2(c: std.json.Cursor, fallback: Vec2) -> Vec2 {
+    let cur = c
+    let v = Vec.new<f64>()
+    while true {
+        let next = cur.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(el) = next else { break }
+        let n = el.as_f64() catch { std.json.Bad { .. } => 0.0 }
+        v.push(n)
+    }
+    if v.len() >= 2 { Vec2.new(v[0], v[1]) } else { fallback }
+}
+
+priv fn parse_color_cursor(c: std.json.Cursor, fallback: Color) -> Color {
+    let k = c.kind() catch { std.json.Bad { .. } => return fallback }
+    match k {
+        .Str => {
+            let s = c.as_str() catch { std.json.Bad { .. } => return fallback }
+            Color.parse(s) ?? fallback
+        }
+        .Number => {
+            let n = c.as_u64() catch { std.json.Bad { .. } => return fallback }
+            Color.from_hex(n)
+        }
+        .Array => {
+            let v = read_vec3(c, Vec3.new(fallback.r, fallback.g, fallback.b))
+            Color.from_srgb(v.x, v.y, v.z)
+        }
+        _ => fallback
+    }
+}
+
+priv fn opt_color(obj: std.json.Cursor, key: str, fallback: Color) -> Color {
+    let f = obj.opt_field(key) catch { std.json.Bad { .. } => return fallback }
+    if f is .Some(fc) { parse_color_cursor(fc, fallback) } else { fallback }
+}
+
+priv fn opt_vec3(obj: std.json.Cursor, key: str, fallback: Vec3) -> Vec3 {
+    let f = obj.opt_field(key) catch { std.json.Bad { .. } => return fallback }
+    if f is .Some(fc) { read_vec3(fc, fallback) } else { fallback }
+}
+
+priv fn opt_vec2(obj: std.json.Cursor, key: str, fallback: Vec2) -> Vec2 {
+    let f = obj.opt_field(key) catch { std.json.Bad { .. } => return fallback }
+    if f is .Some(fc) { read_vec2(fc, fallback) } else { fallback }
+}
+
+pub fn parse_tone_mapping(name: str) -> ToneMapping {
+    match name {
+        "none" | "None" => .None
+        "linear" | "Linear" => .Linear
+        "reinhard" | "Reinhard" => .Reinhard
+        _ => .ACESFilmic
+    }
+}
+
+pub fn parse_scene_json(text: str) -> LoadedScene fails { SceneError } {
+    let raw = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(raw.view_of())
+    let kind = root.kind() catch { err => { fail SceneError { why: "invalid JSON: ${err.format()}" } } }
+    if !(kind is .Object) {
+        fail SceneError { why: "scene root must be a JSON object" }
+    }
+    let check_cur = std.json.Cursor.new(raw.view_of())
+    check_cur.skip_value() catch { err => { fail SceneError { why: "invalid JSON: ${err.format()}" } } }
+    if !check_cur.at_end() {
+        fail SceneError { why: "invalid JSON: trailing characters after root object" }
+    }
+
+    let title = root.str_or("title", "Blood ThreeJS Scene") catch { std.json.Bad { .. } => "Blood ThreeJS Scene" }
+    let cfg = RenderConfig.default_with(800, 600)
+
+    if (root.opt_field("renderer") catch { std.json.Bad { .. } => .None }) is .Some(rc) {
+        cfg.width = rc.u64_or("width", 800) catch { std.json.Bad { .. } => 800u64 }
+        cfg.height = rc.u64_or("height", 600) catch { std.json.Bad { .. } => 600u64 }
+        cfg.ssaa = rc.u64_or("ssaa", 1) catch { std.json.Bad { .. } => 1u64 }
+        cfg.shadows = rc.bool_or("shadows", true) catch { std.json.Bad { .. } => true }
+        cfg.exposure = rc.f64_or("exposure", 1.0) catch { std.json.Bad { .. } => 1.0 }
+        cfg.wireframe_override = rc.bool_or("wireframe", false) catch { std.json.Bad { .. } => false }
+        let tm = rc.str_or("toneMapping", "aces") catch { std.json.Bad { .. } => "aces" }
+        cfg.tone_mapping = parse_tone_mapping(tm)
+    }
+    if cfg.width < 16 { cfg.width = 16 }
+    if cfg.height < 16 { cfg.height = 16 }
+
+    let s = Scene.new()
+
+    // Background
+    if (root.opt_field("background") catch { std.json.Bad { .. } => .None }) is .Some(bgc) {
+        let bk = bgc.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }
+        if bk is .Object {
+            s.background = .Gradient {
+                top: opt_color(bgc, "top", Color.from_hex(0x0b1020))
+                horizon: opt_color(bgc, "horizon", Color.from_hex(0x1f2940))
+                bottom: opt_color(bgc, "bottom", Color.from_hex(0x090b10))
+            }
+        } else {
+            s.background = .Solid(parse_color_cursor(bgc, Color.from_hex(0x0f1117)))
+        }
+    }
+
+    // Fog
+    if (root.opt_field("fog") catch { std.json.Bad { .. } => .None }) is .Some(fc) {
+        let ft = fc.str_or("type", "none") catch { std.json.Bad { .. } => "none" }
+        let fcol = opt_color(fc, "color", Color.from_hex(0x111827))
+        if ft == "linear" {
+            let near = fc.f64_or("near", 5.0) catch { std.json.Bad { .. } => 5.0 }
+            let far = fc.f64_or("far", 25.0) catch { std.json.Bad { .. } => 25.0 }
+            s.fog = .Linear { color: fcol, near, far }
+        } else if ft == "exp2" {
+            let density = fc.f64_or("density", 0.04) catch { std.json.Bad { .. } => 0.04 }
+            s.fog = .Exp2 { color: fcol, density }
+        }
+    }
+
+    // Camera
+    let aspect = cfg.width.to_f64() / cfg.height.to_f64()
+    let cam = Camera.perspective(45.0, aspect, 0.1, 100.0)
+    if (root.opt_field("camera") catch { std.json.Bad { .. } => .None }) is .Some(cc) {
+        let ctype = cc.str_or("type", "perspective") catch { std.json.Bad { .. } => "perspective" }
+        cam.kind = if ctype == "orthographic" { .Orthographic } else { .Perspective }
+        cam.fov = cc.f64_or("fov", 45.0) catch { std.json.Bad { .. } => 45.0 }
+        cam.near = cc.f64_or("near", 0.1) catch { std.json.Bad { .. } => 0.1 }
+        cam.far = cc.f64_or("far", 100.0) catch { std.json.Bad { .. } => 100.0 }
+        cam.ortho_size = cc.f64_or("orthoSize", 6.0) catch { std.json.Bad { .. } => 6.0 }
+        cam.position = opt_vec3(cc, "position", Vec3.new(0.0, 2.0, 6.0))
+        cam.target = opt_vec3(cc, "target", Vec3.zero())
+        cam.up = opt_vec3(cc, "up", Vec3.unit_y())
+    }
+
+    // Textures
+    let tex_map = Map.new<str, u64>()
+    if (root.opt_field("textures") catch { std.json.Bad { .. } => .None }) is .Some(tc) {
+        let tcur = tc
+        while true {
+            let next = tcur.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(item) = next else { break }
+            let tname = item.str_or("name", "tex_${s.textures.len()}") catch { std.json.Bad { .. } => "tex" }
+            let ttype = item.str_or("type", "checker") catch { std.json.Bad { .. } => "checker" }
+            let sz = item.u64_or("size", 128) catch { std.json.Bad { .. } => 128u64 }
+            let cells = item.u64_or("cells", 8) catch { std.json.Bad { .. } => 8u64 }
+            let c1 = opt_color(item, "color1", Color.white())
+            let c2 = opt_color(item, "color2", Color.from_hex(0x334155))
+            let tex = match ttype {
+                "grid" => grid_texture(sz, cells, c1, c2)
+                "gradient" => gradient_texture(sz, c1, c2)
+                "brick" => brick_texture(sz, c1, c2)
+                "marble" => marble_texture(sz, c1, c2)
+                "wood" => wood_texture(sz, c1, c2)
+                "uv" => uv_test_texture(sz)
+                _ => checker_texture(sz, cells, c1, c2)
+            }
+            tex.repeat = opt_vec2(item, "repeat", Vec2.new(1.0, 1.0))
+            tex.offset = opt_vec2(item, "offset", Vec2.zero())
+            let filt = item.str_or("filter", "linear") catch { std.json.Bad { .. } => "linear" }
+            if filt == "nearest" { tex.filter = .Nearest }
+            let tid = s.add_texture(move tex)
+            tex_map.insert(move tname, tid)
+        }
+    }
+
+    // Materials
+    let mat_map = Map.new<str, u64>()
+    if (root.opt_field("materials") catch { std.json.Bad { .. } => .None }) is .Some(mc) {
+        let mcur = mc
+        while true {
+            let next = mcur.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(item) = next else { break }
+            let mname = item.str_or("name", "mat_${s.materials.len()}") catch { std.json.Bad { .. } => "mat" }
+            let m = parse_material_cursor(item, tex_map)
+            let mid = s.add_material(m)
+            mat_map.insert(move mname, mid)
+        }
+    }
+
+    // Geometries
+    let geom_map = Map.new<str, u64>()
+    if (root.opt_field("geometries") catch { std.json.Bad { .. } => .None }) is .Some(gc) {
+        let gcur = gc
+        while true {
+            let next = gcur.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(item) = next else { break }
+            let gname = item.str_or("name", "geom_${s.geometries.len()}") catch { std.json.Bad { .. } => "geom" }
+            let g = parse_geometry_cursor(item)
+            let gid = s.add_geometry(move g)
+            geom_map.insert(move gname, gid)
+        }
+    }
+
+    // Lights
+    if (root.opt_field("lights") catch { std.json.Bad { .. } => .None }) is .Some(lc) {
+        let lcur = lc
+        while true {
+            let next = lcur.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(item) = next else { break }
+            let ltype = item.str_or("type", "directional") catch { std.json.Bad { .. } => "directional" }
+            let col = opt_color(item, "color", Color.white())
+            let intensity = item.f64_or("intensity", 1.0) catch { std.json.Bad { .. } => 1.0 }
+            let pos = opt_vec3(item, "position", Vec3.new(4.0, 6.0, 4.0))
+            let target = opt_vec3(item, "target", Vec3.zero())
+            let l = match ltype {
+                "ambient" => Light.ambient(col, intensity)
+                "hemisphere" => Light.hemisphere(col, opt_color(item, "groundColor", Color.from_hex(0x222222)), intensity)
+                "point" => Light.point(col, intensity, pos, item.f64_or("distance", 0.0) catch { std.json.Bad { .. } => 0.0 }, item.f64_or("decay", 2.0) catch { std.json.Bad { .. } => 2.0 })
+                "spot" => Light.spot(
+                    col,
+                    intensity,
+                    pos,
+                    target,
+                    (item.f64_or("angleDeg", 35.0) catch { std.json.Bad { .. } => 35.0 }) * DEG2RAD,
+                    item.f64_or("penumbra", 0.25) catch { std.json.Bad { .. } => 0.25 },
+                    item.f64_or("distance", 0.0) catch { std.json.Bad { .. } => 0.0 },
+                )
+                _ => {
+                    let dl = Light.directional(col, intensity, pos, target)
+                    dl.cast_shadow = item.bool_or("castShadow", false) catch { std.json.Bad { .. } => false }
+                    dl.shadow_size = item.f64_or("shadowSize", 8.0) catch { std.json.Bad { .. } => 8.0 }
+                    dl.shadow_res = item.u64_or("shadowRes", 512) catch { std.json.Bad { .. } => 512u64 }
+                    dl.shadow_bias = item.f64_or("shadowBias", 0.002) catch { std.json.Bad { .. } => 0.002 }
+                    dl
+                }
+            }
+            s.add_light(l)
+        }
+    }
+    if s.lights.len() == 0 {
+        s.add_light(Light.hemisphere(Color.from_hex(0xe2e8f0), Color.from_hex(0x1e293b), 0.5))
+        let dl = Light.directional(Color.white(), 2.0, Vec3.new(5.0, 8.0, 6.0), Vec3.zero())
+        dl.cast_shadow = true
+        s.add_light(dl)
+    }
+
+    // Objects (recursive)
+    if (root.opt_field("objects") catch { std.json.Bad { .. } => .None }) is .Some(oc) {
+        parse_objects_array(mut s, oc, NO_PARENT, geom_map, mat_map, tex_map, 0)
+    }
+
+    s.update_matrix_world()
+    LoadedScene { title, scene: move s, camera: cam, config: cfg }
+}
+
+priv fn parse_material_cursor(item: std.json.Cursor, tex_map: Map<str, u64>) -> Material {
+    let mtype = item.str_or("type", "standard") catch { std.json.Bad { .. } => "standard" }
+    let col = opt_color(item, "color", Color.from_hex(0xcccccc))
+    let m = match mtype {
+        "basic" => Material.basic(col)
+        "normal" => Material.normal()
+        "depth" => Material.depth()
+        "lambert" => Material.lambert(col)
+        "phong" => Material.phong(col, item.f64_or("shininess", 32.0) catch { std.json.Bad { .. } => 32.0 })
+        "toon" => Material.toon(col, item.u64_or("toonSteps", 4) catch { std.json.Bad { .. } => 4u64 })
+        "line" => Material.line_basic(col)
+        "points" => Material.points(col, item.f64_or("pointSize", 3.0) catch { std.json.Bad { .. } => 3.0 })
+        _ => Material.standard(col, item.f64_or("metalness", 0.1) catch { std.json.Bad { .. } => 0.1 }, item.f64_or("roughness", 0.5) catch { std.json.Bad { .. } => 0.5 })
+    }
+    m.emissive = opt_color(item, "emissive", Color.black())
+    m.emissive_intensity = item.f64_or("emissiveIntensity", 1.0) catch { std.json.Bad { .. } => 1.0 }
+    if (item.opt_field("specular") catch { std.json.Bad { .. } => .None }) is .Some(sc) {
+        m.specular = parse_color_cursor(sc, m.specular)
+    }
+    m.opacity = clamp01(item.f64_or("opacity", 1.0) catch { std.json.Bad { .. } => 1.0 })
+    m.transparent = (item.bool_or("transparent", false) catch { std.json.Bad { .. } => false }) || m.opacity < 0.999
+    m.wireframe = item.bool_or("wireframe", false) catch { std.json.Bad { .. } => false }
+    m.flat_shading = item.bool_or("flatShading", false) catch { std.json.Bad { .. } => false }
+    m.vertex_colors = item.bool_or("vertexColors", m.vertex_colors) catch { std.json.Bad { .. } => m.vertex_colors }
+    let side_s = item.str_or("side", "front") catch { std.json.Bad { .. } => "front" }
+    m.side = if side_s == "double" { .DoubleSide } else if side_s == "back" { .BackSide } else { .FrontSide }
+    if (item.opt_str("map") catch { std.json.Bad { .. } => .None }) is .Some(tref) {
+        if tex_map.lookup(tref) is .Some(tid) { m.map = .Some(tid) }
+    }
+    m
+}
+
+priv fn parse_geometry_cursor(item: std.json.Cursor) -> BufferGeometry {
+    let gtype = item.str_or("type", "box") catch { std.json.Bad { .. } => "box" }
+    match gtype {
+        "sphere" => sphere_geometry(
+            item.f64_or("radius", 1.0) catch { std.json.Bad { .. } => 1.0 },
+            item.u64_or("widthSegments", 28) catch { std.json.Bad { .. } => 28u64 },
+            item.u64_or("heightSegments", 18) catch { std.json.Bad { .. } => 18u64 },
+        )
+        "plane" => plane_geometry(
+            item.f64_or("width", 2.0) catch { std.json.Bad { .. } => 2.0 },
+            item.f64_or("height", 2.0) catch { std.json.Bad { .. } => 2.0 },
+            item.u64_or("widthSegments", 1) catch { std.json.Bad { .. } => 1u64 },
+            item.u64_or("heightSegments", 1) catch { std.json.Bad { .. } => 1u64 },
+        )
+        "cylinder" => cylinder_geometry(
+            item.f64_or("radiusTop", 0.5) catch { std.json.Bad { .. } => 0.5 },
+            item.f64_or("radiusBottom", 0.5) catch { std.json.Bad { .. } => 0.5 },
+            item.f64_or("height", 1.5) catch { std.json.Bad { .. } => 1.5 },
+            item.u64_or("radialSegments", 24) catch { std.json.Bad { .. } => 24u64 },
+            item.u64_or("heightSegments", 1) catch { std.json.Bad { .. } => 1u64 },
+            item.bool_or("openEnded", false) catch { std.json.Bad { .. } => false },
+        )
+        "cone" => cone_geometry(
+            item.f64_or("radius", 0.6) catch { std.json.Bad { .. } => 0.6 },
+            item.f64_or("height", 1.4) catch { std.json.Bad { .. } => 1.4 },
+            item.u64_or("radialSegments", 24) catch { std.json.Bad { .. } => 24u64 },
+            item.u64_or("heightSegments", 1) catch { std.json.Bad { .. } => 1u64 },
+            item.bool_or("openEnded", false) catch { std.json.Bad { .. } => false },
+        )
+        "torus" => torus_geometry(
+            item.f64_or("radius", 1.0) catch { std.json.Bad { .. } => 1.0 },
+            item.f64_or("tube", 0.3) catch { std.json.Bad { .. } => 0.3 },
+            item.u64_or("radialSegments", 16) catch { std.json.Bad { .. } => 16u64 },
+            item.u64_or("tubularSegments", 40) catch { std.json.Bad { .. } => 40u64 },
+            item.f64_or("arc", TAU) catch { std.json.Bad { .. } => TAU },
+        )
+        "torusknot" => torus_knot_geometry(
+            item.f64_or("radius", 1.0) catch { std.json.Bad { .. } => 1.0 },
+            item.f64_or("tube", 0.3) catch { std.json.Bad { .. } => 0.3 },
+            item.u64_or("tubularSegments", 80) catch { std.json.Bad { .. } => 80u64 },
+            item.u64_or("radialSegments", 16) catch { std.json.Bad { .. } => 16u64 },
+            item.u64_or("p", 2) catch { std.json.Bad { .. } => 2u64 },
+            item.u64_or("q", 3) catch { std.json.Bad { .. } => 3u64 },
+        )
+        "tetrahedron" => tetrahedron_geometry(item.f64_or("radius", 1.0) catch { std.json.Bad { .. } => 1.0 }, item.u64_or("detail", 0) catch { std.json.Bad { .. } => 0u64 })
+        "octahedron" => octahedron_geometry(item.f64_or("radius", 1.0) catch { std.json.Bad { .. } => 1.0 }, item.u64_or("detail", 0) catch { std.json.Bad { .. } => 0u64 })
+        "icosahedron" => icosahedron_geometry(item.f64_or("radius", 1.0) catch { std.json.Bad { .. } => 1.0 }, item.u64_or("detail", 0) catch { std.json.Bad { .. } => 0u64 })
+        "dodecahedron" => dodecahedron_geometry(item.f64_or("radius", 1.0) catch { std.json.Bad { .. } => 1.0 }, item.u64_or("detail", 0) catch { std.json.Bad { .. } => 0u64 })
+        "circle" => circle_geometry(item.f64_or("radius", 1.0) catch { std.json.Bad { .. } => 1.0 }, item.u64_or("segments", 32) catch { std.json.Bad { .. } => 32u64 })
+        "ring" => ring_geometry(
+            item.f64_or("innerRadius", 0.5) catch { std.json.Bad { .. } => 0.5 },
+            item.f64_or("outerRadius", 1.0) catch { std.json.Bad { .. } => 1.0 },
+            item.u64_or("segments", 32) catch { std.json.Bad { .. } => 32u64 },
+        )
+        "grid" => grid_helper(
+            item.f64_or("size", 10.0) catch { std.json.Bad { .. } => 10.0 },
+            item.u64_or("divisions", 10) catch { std.json.Bad { .. } => 10u64 },
+            opt_color(item, "colorCenter", Color.from_hex(0x94a3b8)),
+            opt_color(item, "colorGrid", Color.from_hex(0x334155)),
+        )
+        "axes" => axes_helper(item.f64_or("size", 2.0) catch { std.json.Bad { .. } => 2.0 })
+        "obj" => {
+            let txt = (item.opt_str("data") catch { std.json.Bad { .. } => .None }) ?? "# empty obj"
+            parse_obj(txt)
+        }
+        _ => box_geometry(
+            item.f64_or("width", 1.0) catch { std.json.Bad { .. } => 1.0 },
+            item.f64_or("height", 1.0) catch { std.json.Bad { .. } => 1.0 },
+            item.f64_or("depth", 1.0) catch { std.json.Bad { .. } => 1.0 },
+            item.u64_or("widthSegments", 1) catch { std.json.Bad { .. } => 1u64 },
+            item.u64_or("heightSegments", 1) catch { std.json.Bad { .. } => 1u64 },
+            item.u64_or("depthSegments", 1) catch { std.json.Bad { .. } => 1u64 },
+        )
+    }
+}
+
+priv fn parse_objects_array(
+    mut s: Scene,
+    arr_cur: std.json.Cursor,
+    parent_id: u64,
+    geom_map: Map<str, u64>,
+    mat_map: Map<str, u64>,
+    tex_map: Map<str, u64>,
+    depth: u64,
+) {
+    if depth > 16 { return }
+    let cur = arr_cur
+    while true {
+        let next = cur.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(item) = next else { break }
+        let name = item.str_or("name", "node_${s.nodes.len()}") catch { std.json.Bad { .. } => "node" }
+        let otype = item.str_or("type", "mesh") catch { std.json.Bad { .. } => "mesh" }
+
+        // Resolve geometry (named reference or inline object)
+        let gid_opt: Option<u64> = .None
+        if (item.opt_field("geometry") catch { std.json.Bad { .. } => .None }) is .Some(gf) {
+            let gk = gf.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }
+            if gk is .Str {
+                let gname = gf.as_str() catch { std.json.Bad { .. } => "__none__" }
+                gid_opt = geom_map.lookup(gname)
+            } else if gk is .Object {
+                let g = parse_geometry_cursor(gf)
+                gid_opt = .Some(s.add_geometry(move g))
+            }
+        }
+
+        // Resolve material (named reference or inline object)
+        let mid_opt: Option<u64> = .None
+        if (item.opt_field("material") catch { std.json.Bad { .. } => .None }) is .Some(mf) {
+            let mk = mf.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }
+            if mk is .Str {
+                let mname = mf.as_str() catch { std.json.Bad { .. } => "__none__" }
+                mid_opt = mat_map.lookup(mname)
+            } else if mk is .Object {
+                let m = parse_material_cursor(mf, tex_map)
+                mid_opt = .Some(s.add_material(m))
+            }
+        }
+
+        let nid = match otype {
+            "group" => s.add_group(name)
+            "lines" => {
+                let g = gid_opt ?? s.add_geometry(axes_helper(1.0))
+                let m = mid_opt ?? s.add_material(Material.line_basic(Color.white()))
+                s.add_lines(name, g, m)
+            }
+            "points" => {
+                let g = gid_opt ?? s.add_geometry(sphere_geometry(1.0, 8, 6))
+                let m = mid_opt ?? s.add_material(Material.points(Color.white(), 3.0))
+                s.add_points(name, g, m)
+            }
+            _ => {
+                let g = gid_opt ?? s.add_geometry(box_geometry(1.0, 1.0, 1.0, 1, 1, 1))
+                let m = mid_opt ?? s.add_material(Material.standard(Color.from_hex(0xcccccc), 0.1, 0.5))
+                s.add_mesh(name, g, m)
+            }
+        }
+
+        s.nodes[nid].position = opt_vec3(item, "position", Vec3.zero())
+        if (item.opt_field("rotationDeg") catch { std.json.Bad { .. } => .None }) is .Some(rd) {
+            let v = read_vec3(rd, Vec3.zero())
+            s.nodes[nid].rotation = Euler.new(v.x * DEG2RAD, v.y * DEG2RAD, v.z * DEG2RAD)
+        } else {
+            let v = opt_vec3(item, "rotation", Vec3.zero())
+            s.nodes[nid].rotation = Euler.new(v.x, v.y, v.z)
+        }
+        s.nodes[nid].scale = opt_vec3(item, "scale", Vec3.one())
+        s.nodes[nid].visible = item.bool_or("visible", true) catch { std.json.Bad { .. } => true }
+        s.nodes[nid].cast_shadow = item.bool_or("castShadow", s.nodes[nid].cast_shadow) catch { std.json.Bad { .. } => s.nodes[nid].cast_shadow }
+        s.nodes[nid].receive_shadow = item.bool_or("receiveShadow", s.nodes[nid].receive_shadow) catch { std.json.Bad { .. } => s.nodes[nid].receive_shadow }
+
+        if parent_id != NO_PARENT {
+            s.set_parent(nid, parent_id)
+        }
+        if (item.opt_field("children") catch { std.json.Bad { .. } => .None }) is .Some(ch) {
+            parse_objects_array(mut s, ch, nid, geom_map, mat_map, tex_map, depth + 1)
+        }
+    }
+}

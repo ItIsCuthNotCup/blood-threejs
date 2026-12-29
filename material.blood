@@ -1,0 +1,422 @@
+/// Three.js-compatible Materials and procedural RGBA Textures in pure Blood.
+namespace bthree
+
+@derive(Copy, Eq)
+pub enum WrapMode {
+    Repeat
+    ClampToEdge
+    MirroredRepeat
+}
+
+@derive(Copy, Eq)
+pub enum FilterMode {
+    Linear
+    Nearest
+}
+
+pub struct Texture {
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<u8>       // sRGB RGBA8, length = width * height * 4
+    pub linear_rgba: Vec<f32> // Pre-linearized RGBA f32 for fast zero-pow sampling
+    pub wrap_s: WrapMode
+    pub wrap_t: WrapMode
+    pub filter: FilterMode
+    pub repeat: Vec2
+    pub offset: Vec2
+}
+
+pub fn Texture.new(width: u64, height: u64, move pixels: Vec<u8>) -> Texture {
+    let lut = [0.0f32; 256]
+    for i in 0u64..256 {
+        lut[i] = srgb_to_linear(i.to_f64() / 255.0).to_f32()
+    }
+    let count = width * height
+    let lin = Vec.with_capacity<f32>(count * 4)
+    for i in 0u64..count {
+        let off = i * 4
+        if off + 3 < pixels.len() {
+            lin.push(lut[pixels[off].to_u64()])
+            lin.push(lut[pixels[off + 1].to_u64()])
+            lin.push(lut[pixels[off + 2].to_u64()])
+            lin.push((pixels[off + 3].to_f64() / 255.0).to_f32())
+        } else {
+            lin.push(1.0f32); lin.push(1.0f32); lin.push(1.0f32); lin.push(1.0f32)
+        }
+    }
+    Texture {
+        width
+        height
+        pixels: move pixels
+        linear_rgba: move lin
+        wrap_s: .Repeat
+        wrap_t: .Repeat
+        filter: .Linear
+        repeat: Vec2.new(1.0, 1.0)
+        offset: Vec2.zero()
+    }
+}
+
+priv fn wrap_coord(v: f64, mode: WrapMode) -> f64 {
+    match mode {
+        .Repeat => std.f64.rem_euclid(v, 1.0)
+        .ClampToEdge => clamp01(v)
+        .MirroredRepeat => {
+            let t = std.f64.rem_euclid(v, 2.0)
+            if t <= 1.0 { t } else { 2.0 - t }
+        }
+    }
+}
+
+priv fn texel_linear(t: Texture, ix: u64, iy: u64) -> (Color, f64) {
+    let x = if ix >= t.width { t.width - 1 } else { ix }
+    let y = if iy >= t.height { t.height - 1 } else { iy }
+    let idx = (y * t.width + x) * 4
+    let r = t.linear_rgba[idx].to_f64()
+    let g = t.linear_rgba[idx + 1].to_f64()
+    let b = t.linear_rgba[idx + 2].to_f64()
+    let a = t.linear_rgba[idx + 3].to_f64()
+    (Color.rgb(r, g, b), a)
+}
+
+/// Samples texture at UV coordinates (returns linear RGB + alpha).
+pub fn Texture.sample(t: Texture, u_in: f64, v_in: f64) -> (Color, f64) {
+    if t.width == 0 || t.height == 0 || t.pixels.len() < t.width * t.height * 4 {
+        return (Color.white(), 1.0)
+    }
+    let u = wrap_coord(u_in * t.repeat.x + t.offset.x, t.wrap_s)
+    // Three.js flipY default: v=1 is top row (y=0), v=0 is bottom row (y=height-1)
+    let v = wrap_coord(1.0 - (v_in * t.repeat.y + t.offset.y), t.wrap_t)
+    let fx = u * t.width.to_f64() - 0.5
+    let fy = v * t.height.to_f64() - 0.5
+    match t.filter {
+        .Nearest => {
+            let ix = clamp_f64((fx + 0.5).floor(), 0.0, (t.width - 1).to_f64()).to_u64()
+            let iy = clamp_f64((fy + 0.5).floor(), 0.0, (t.height - 1).to_f64()).to_u64()
+            texel_linear(t, ix, iy)
+        }
+        .Linear => {
+            let x0i = fx.floor().to_i64()
+            let y0i = fy.floor().to_i64()
+            let tx = fx - x0i.to_f64()
+            let ty = fy - y0i.to_f64()
+            let w = t.width.to_i64()
+            let h = t.height.to_i64()
+            let x0 = wrap_idx(x0i, w, t.wrap_s)
+            let x1 = wrap_idx(x0i + 1, w, t.wrap_s)
+            let y0 = wrap_idx(y0i, h, t.wrap_t)
+            let y1 = wrap_idx(y0i + 1, h, t.wrap_t)
+            let (c00, a00) = texel_linear(t, x0, y0)
+            let (c10, a10) = texel_linear(t, x1, y0)
+            let (c01, a01) = texel_linear(t, x0, y1)
+            let (c11, a11) = texel_linear(t, x1, y1)
+            let top = c00.lerp(c10, tx)
+            let bot = c01.lerp(c11, tx)
+            let a_top = lerp_f64(a00, a10, tx)
+            let a_bot = lerp_f64(a01, a11, tx)
+            (top.lerp(bot, ty), lerp_f64(a_top, a_bot, ty))
+        }
+    }
+}
+
+priv fn wrap_idx(i: i64, n: i64, mode: WrapMode) -> u64 {
+    if n <= 1 { return 0u64 }
+    match mode {
+        .ClampToEdge => {
+            if i < 0 { 0u64 } else if i >= n { (n - 1).to_u64() } else { i.to_u64() }
+        }
+        .Repeat => {
+            let m = i % n
+            (if m < 0 { m + n } else { m }).to_u64()
+        }
+        .MirroredRepeat => {
+            let period = n * 2
+            let m = i % period
+            let pos = if m < 0 { m + period } else { m }
+            (if pos < n { pos } else { period - 1 - pos }).to_u64()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Procedural DataTexture Generators
+// ---------------------------------------------------------------------------
+
+priv fn hash2d(x: i64, y: i64) -> f64 {
+    let a = x.to_u64().wrapping_mul(374761393u64)
+    let b = y.to_u64().wrapping_mul(668265263u64)
+    let h = a ^ b ^ 1442695040888963407u64
+    let m = (h ^ (h >> 13u64)).wrapping_mul(1274126177u64)
+    let z = m ^ (m >> 16u64)
+    (z & 0xffffffu64).to_f64() / 16777215.0
+}
+
+priv fn value_noise_2d(x: f64, y: f64) -> f64 {
+    let xi = x.floor().to_i64()
+    let yi = y.floor().to_i64()
+    let fx = x - xi.to_f64()
+    let fy = y - yi.to_f64()
+    let ux = fx * fx * (3.0 - 2.0 * fx)
+    let uy = fy * fy * (3.0 - 2.0 * fy)
+    let a = hash2d(xi, yi)
+    let b = hash2d(xi + 1, yi)
+    let c = hash2d(xi, yi + 1)
+    let d = hash2d(xi + 1, yi + 1)
+    lerp_f64(lerp_f64(a, b, ux), lerp_f64(c, d, ux), uy)
+}
+
+priv fn fbm_2d(x: f64, y: f64) -> f64 {
+    let sum = 0.0
+    let amp = 0.5
+    let freq = 1.0
+    for _ in 0u64..4 {
+        sum += amp * value_noise_2d(x * freq, y * freq)
+        freq *= 2.0
+        amp *= 0.5
+    }
+    sum
+}
+
+pub fn checker_texture(size_in: u64, cells_in: u64, c1: Color, c2: Color) -> Texture {
+    let size = if size_in < 4 { 64u64 } else { size_in }
+    let cells = if cells_in == 0 { 8u64 } else { cells_in }
+    let (r1, g1, b1) = c1.to_srgb_u8()
+    let (r2, g2, b2) = c2.to_srgb_u8()
+    let pix = Vec.with_capacity<u8>(size * size * 4)
+    for y in 0u64..size {
+        let cy = (y * cells) / size
+        for x in 0u64..size {
+            let cx = (x * cells) / size
+            if (cx + cy) % 2 == 0 {
+                pix.push(r1); pix.push(g1); pix.push(b1); pix.push(255u8)
+            } else {
+                pix.push(r2); pix.push(g2); pix.push(b2); pix.push(255u8)
+            }
+        }
+    }
+    Texture.new(size, size, move pix)
+}
+
+pub fn grid_texture(size_in: u64, cells_in: u64, bg: Color, line_col: Color) -> Texture {
+    let size = if size_in < 8 { 128u64 } else { size_in }
+    let cells = if cells_in == 0 { 8u64 } else { cells_in }
+    let step = if size / cells == 0 { 1u64 } else { size / cells }
+    let (br, bgc, bb) = bg.to_srgb_u8()
+    let (lr, lg, lb) = line_col.to_srgb_u8()
+    let pix = Vec.with_capacity<u8>(size * size * 4)
+    for y in 0u64..size {
+        let on_y = y % step == 0 || y % step == 1
+        for x in 0u64..size {
+            let on_x = x % step == 0 || x % step == 1
+            if on_x || on_y {
+                pix.push(lr); pix.push(lg); pix.push(lb); pix.push(255u8)
+            } else {
+                pix.push(br); pix.push(bgc); pix.push(bb); pix.push(255u8)
+            }
+        }
+    }
+    Texture.new(size, size, move pix)
+}
+
+pub fn gradient_texture(size_in: u64, c_top: Color, c_bottom: Color) -> Texture {
+    let size = if size_in < 4 { 64u64 } else { size_in }
+    let pix = Vec.with_capacity<u8>(size * size * 4)
+    for y in 0u64..size {
+        let t = y.to_f64() / (size - 1).to_f64()
+        let (r, g, b) = c_top.lerp(c_bottom, t).to_srgb_u8()
+        for _ in 0u64..size {
+            pix.push(r); pix.push(g); pix.push(b); pix.push(255u8)
+        }
+    }
+    Texture.new(size, size, move pix)
+}
+
+pub fn brick_texture(size_in: u64, brick_col: Color, mortar_col: Color) -> Texture {
+    let size = if size_in < 16 { 128u64 } else { size_in }
+    let pix = Vec.with_capacity<u8>(size * size * 4)
+    let rows = 8.0
+    let cols = 4.0
+    for y in 0u64..size {
+        let v = y.to_f64() / size.to_f64() * rows
+        let row_i = v.floor().to_u64()
+        let vf = v - row_i.to_f64()
+        let x_off = if row_i % 2 == 1 { 0.5 } else { 0.0 }
+        for x in 0u64..size {
+            let u = x.to_f64() / size.to_f64() * cols + x_off
+            let col_i = u.floor().to_u64()
+            let uf = u - col_i.to_f64()
+            let is_mortar = vf < 0.08 || uf < 0.05
+            let c = if is_mortar {
+                mortar_col
+            } else {
+                let jitter = 0.88 + 0.24 * hash2d(col_i.to_i64(), row_i.to_i64())
+                brick_col.scale(jitter)
+            }
+            let (r, g, b) = c.to_srgb_u8()
+            pix.push(r); pix.push(g); pix.push(b); pix.push(255u8)
+        }
+    }
+    Texture.new(size, size, move pix)
+}
+
+pub fn marble_texture(size_in: u64, base_col: Color, vein_col: Color) -> Texture {
+    let size = if size_in < 16 { 128u64 } else { size_in }
+    let pix = Vec.with_capacity<u8>(size * size * 4)
+    for y in 0u64..size {
+        let v = y.to_f64() / size.to_f64()
+        for x in 0u64..size {
+            let u = x.to_f64() / size.to_f64()
+            let n = fbm_2d(u * 6.0, v * 6.0)
+            let wave = std.f64.sin((u * 4.0 + v * 2.0 + n * 4.5) * PI)
+            let vein = std.f64.pow(std.f64.abs(wave), 0.35)
+            let c = vein_col.lerp(base_col, clamp01(vein))
+            let (r, g, b) = c.to_srgb_u8()
+            pix.push(r); pix.push(g); pix.push(b); pix.push(255u8)
+        }
+    }
+    Texture.new(size, size, move pix)
+}
+
+pub fn wood_texture(size_in: u64, light_col: Color, dark_col: Color) -> Texture {
+    let size = if size_in < 16 { 128u64 } else { size_in }
+    let pix = Vec.with_capacity<u8>(size * size * 4)
+    for y in 0u64..size {
+        let v = y.to_f64() / size.to_f64()
+        for x in 0u64..size {
+            let u = x.to_f64() / size.to_f64()
+            let n = fbm_2d(u * 3.0, v * 10.0)
+            let ring = std.f64.fract((u * 8.0 + n * 1.4))
+            let band = 0.5 + 0.5 * std.f64.sin(ring * TAU)
+            let c = dark_col.lerp(light_col, clamp01(band))
+            let (r, g, b) = c.to_srgb_u8()
+            pix.push(r); pix.push(g); pix.push(b); pix.push(255u8)
+        }
+    }
+    Texture.new(size, size, move pix)
+}
+
+pub fn uv_test_texture(size_in: u64) -> Texture {
+    let size = if size_in < 16 { 128u64 } else { size_in }
+    let pix = Vec.with_capacity<u8>(size * size * 4)
+    for y in 0u64..size {
+        let v = 1.0 - y.to_f64() / (size - 1).to_f64()
+        for x in 0u64..size {
+            let u = x.to_f64() / (size - 1).to_f64()
+            let chk = ((x * 8) / size + (y * 8) / size) % 2 == 0
+            let boost = if chk { 1.0 } else { 0.72 }
+            let r = clamp_f64(u * boost * 255.0, 0.0, 255.0).to_u8()
+            let g = clamp_f64(v * boost * 255.0, 0.0, 255.0).to_u8()
+            let b = clamp_f64((1.0 - u) * 0.5 * boost * 255.0, 0.0, 255.0).to_u8()
+            pix.push(r); pix.push(g); pix.push(b); pix.push(255u8)
+        }
+    }
+    Texture.new(size, size, move pix)
+}
+
+// ---------------------------------------------------------------------------
+// Three.js Material System
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum Side {
+    FrontSide
+    BackSide
+    DoubleSide
+}
+
+@derive(Copy, Eq)
+pub enum MaterialKind {
+    Basic
+    Normal
+    Depth
+    Lambert
+    Phong
+    Standard
+    Toon
+    LineBasic
+    Points
+}
+
+@derive(Copy)
+pub struct Material {
+    pub kind: MaterialKind
+    pub color: Color
+    pub emissive: Color
+    pub emissive_intensity: f64
+    pub specular: Color
+    pub shininess: f64
+    pub metalness: f64
+    pub roughness: f64
+    pub opacity: f64
+    pub transparent: bool
+    pub wireframe: bool
+    pub flat_shading: bool
+    pub side: Side
+    pub vertex_colors: bool
+    pub depth_test: bool
+    pub depth_write: bool
+    pub map: Option<u64>
+    pub toon_steps: u64
+    pub point_size: f64
+}
+
+pub fn Material.default_of(kind: MaterialKind, color: Color) -> Material {
+    Material {
+        kind
+        color
+        emissive: Color.black()
+        emissive_intensity: 1.0
+        specular: Color.from_hex(0x222222)
+        shininess: 32.0
+        metalness: 0.0
+        roughness: 0.5
+        opacity: 1.0
+        transparent: false
+        wireframe: false
+        flat_shading: false
+        side: .FrontSide
+        vertex_colors: false
+        depth_test: true
+        depth_write: true
+        map: .None
+        toon_steps: 4
+        point_size: 3.0
+    }
+}
+
+pub fn Material.basic(color: Color) -> Material { Material.default_of(.Basic, color) }
+pub fn Material.normal() -> Material { Material.default_of(.Normal, Color.white()) }
+pub fn Material.depth() -> Material { Material.default_of(.Depth, Color.white()) }
+pub fn Material.lambert(color: Color) -> Material { Material.default_of(.Lambert, color) }
+
+pub fn Material.phong(color: Color, shininess: f64) -> Material {
+    let m = Material.default_of(.Phong, color)
+    m.shininess = shininess
+    m.specular = Color.from_hex(0x666666)
+    m
+}
+
+pub fn Material.standard(color: Color, metalness: f64, roughness: f64) -> Material {
+    let m = Material.default_of(.Standard, color)
+    m.metalness = clamp01(metalness)
+    m.roughness = clamp_f64(roughness, 0.04, 1.0)
+    m
+}
+
+pub fn Material.toon(color: Color, steps: u64) -> Material {
+    let m = Material.default_of(.Toon, color)
+    m.toon_steps = if steps < 2 { 2u64 } else { steps }
+    m
+}
+
+pub fn Material.line_basic(color: Color) -> Material {
+    let m = Material.default_of(.LineBasic, color)
+    m.side = .DoubleSide
+    m
+}
+
+pub fn Material.points(color: Color, size: f64) -> Material {
+    let m = Material.default_of(.Points, color)
+    m.point_size = size
+    m
+}

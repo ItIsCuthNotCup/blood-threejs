@@ -1,0 +1,457 @@
+/// Blood ThreeJS (`bthree`) CLI — native multi-core 3D engine & PBR renderer in pure Blood.
+namespace bthree
+
+pub const VERSION: str = "0.1.0"
+
+struct CliArgs {
+    pos: Vec<str>
+    flags: Map<str, str>
+}
+
+const BOOL_FLAGS: str = " wireframe no-shadows ansi help version "
+const VALUE_FLAGS: str = " o output width height ssaa time yaw pitch zoom tone exposure frames orbit duration prefix ndc origin dir demo "
+
+fn parse_cli(raw: [str]) -> CliArgs fails { SceneError } {
+    let pos = Vec.new<str>()
+    let flags = Map.new<str, str>()
+    let i: u64 = 0
+    while i < raw.len() {
+        let a = raw[i]
+        i += 1
+        if a == "-h" || a == "--help" {
+            flags.insert("help", "yes")
+            continue
+        }
+        if a == "-V" || a == "--version" {
+            flags.insert("version", "yes")
+            continue
+        }
+        if a == "-o" {
+            if i >= raw.len() { fail SceneError { why: "-o needs a path" } }
+            flags.insert("o", raw[i].clone())
+            i += 1
+            continue
+        }
+        if !a.starts_with("--") {
+            pos.push(a.clone())
+            continue
+        }
+        let body = a[2..a.len()].clone()
+        let eq = body.find("=") catch { NotFound { .. } => body.len() }
+        let (key, inline_val) = if eq < body.len() {
+            (body[0..eq].clone(), Option<str>.Some(body[eq + 1..body.len()].clone()))
+        } else {
+            (body.clone(), Option<str>.None)
+        }
+        if BOOL_FLAGS.contains(" $key ") {
+            flags.insert(move key, "yes")
+            continue
+        }
+        if !VALUE_FLAGS.contains(" $key ") {
+            fail SceneError { why: "unknown flag --$key (run `bthree --help`)" }
+        }
+        if inline_val is .Some(v) {
+            flags.insert(move key, move v)
+        } else {
+            if i >= raw.len() { fail SceneError { why: "--$key needs a value" } }
+            flags.insert(move key, raw[i].clone())
+            i += 1
+        }
+    }
+    CliArgs { pos, flags }
+}
+
+fn CliArgs.has(a: CliArgs, k: str) -> bool { a.flags.contains(k) }
+
+fn CliArgs.opt(a: CliArgs, k: str) -> Option<str> { a.flags.lookup(k) }
+
+fn CliArgs.out_path(a: CliArgs) -> Option<str> {
+    if a.opt("o") is .Some(v) { .Some(v) } else { a.opt("output") }
+}
+
+fn CliArgs.u64_or(a: CliArgs, k: str, fb: u64) -> u64 fails { SceneError } {
+    if a.opt(k) is .Some(s) {
+        std.num.parse_u64(s) catch { _ => { fail SceneError { why: "--$k expects an integer, got '$s'" } } }
+    } else {
+        fb
+    }
+}
+
+fn CliArgs.f64_or(a: CliArgs, k: str, fb: f64) -> f64 fails { SceneError } {
+    if a.opt(k) is .Some(s) {
+        std.num.parse_f64(s) catch { _ => { fail SceneError { why: "--$k expects a number, got '$s'" } } }
+    } else {
+        fb
+    }
+}
+
+fn parse_csv_f64(s: str) -> Vec<f64> fails { SceneError } {
+    let out = Vec.new<f64>()
+    for p in s.split(",") {
+        let v = std.num.parse_f64(p.trim()) catch { _ => { fail SceneError { why: "expected number in '$s'" } } }
+        out.push(v)
+    }
+    out
+}
+
+fn wrap_model_studio(move g_in: BufferGeometry, title: str, aspect: f64) -> LoadedScene {
+    let g = move g_in
+    g.compute_bounds()
+    let center = g.bounding_box.center()
+    let sz = g.bounding_box.size()
+    let max_dim = std.f64.max(sz.x, std.f64.max(sz.y, sz.z))
+    let scale = if max_dim > EPS { 2.4 / max_dim } else { 1.0 }
+    g.translate(0.0 - center.x, 0.0 - center.y, 0.0 - center.z)
+    g.scale(scale, scale, scale)
+    g.compute_bounds()
+    let floor_y = g.bounding_box.min.y - 0.02
+
+    let s = Scene.new()
+    s.background = .Gradient {
+        top: Color.from_hex(0x0b1020)
+        horizon: Color.from_hex(0x1f2940)
+        bottom: Color.from_hex(0x090b10)
+    }
+    let g_floor = plane_geometry(18.0, 18.0, 1, 1)
+    g_floor.rotate_x(0.0 - HALF_PI)
+    let gid_fl = s.add_geometry(move g_floor)
+    let gid_m = s.add_geometry(move g)
+
+    let chk = checker_texture(128, 10, Color.from_hex(0x2b3242), Color.from_hex(0x181c26))
+    let tid = s.add_texture(move chk)
+    let m_fl = Material.standard(Color.white(), 0.1, 0.6)
+    m_fl.map = .Some(tid)
+    let mid_fl = s.add_material(m_fl)
+    let mid_m = s.add_material(Material.standard(Color.from_hex(0xe2e8f0), 0.35, 0.28))
+
+    let fl = s.add_mesh("studio_floor", gid_fl, mid_fl)
+    s.nodes[fl].position = Vec3.new(0.0, floor_y, 0.0)
+    s.nodes[fl].cast_shadow = false
+
+    let _ = s.add_mesh("model", gid_m, mid_m)
+
+    s.add_light(Light.hemisphere(Color.from_hex(0xe2e8f0), Color.from_hex(0x1e293b), 0.5))
+    let key = Light.directional(Color.from_hex(0xfff7ed), 2.3, Vec3.new(5.0, 8.0, 5.0), Vec3.zero())
+    key.cast_shadow = true
+    key.shadow_size = 4.5
+    s.add_light(key)
+    s.add_light(Light.point(Color.from_hex(0x60a5fa), 1.4, Vec3.new(-4.5, 2.5, -3.5), 16.0, 2.0))
+
+    s.update_matrix_world()
+    let cam = Camera.perspective(45.0, aspect, 0.1, 100.0)
+    cam.position = Vec3.new(0.0, 1.4, 5.2)
+    cam.target = Vec3.zero()
+    LoadedScene { title: title.clone(), scene: move s, camera: cam, config: RenderConfig.default_with(800, 600) }
+}
+
+fn load_source(spec: str, aspect: f64, t_sec: f64) -> LoadedScene needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, SceneError } {
+    if spec.starts_with("demo:") {
+        let name = spec[5..spec.len()].clone()
+        return build_demo(name, aspect, t_sec)?
+    }
+    if spec.ends_with(".obj") || spec.ends_with(".OBJ") {
+        let text = std.sys.Fs.read_text(spec)?
+        let g = parse_obj(text)
+        if g.triangle_count() == 0 { fail SceneError { why: "OBJ file '$spec' has no triangles" } }
+        return wrap_model_studio(move g, "OBJ: $spec", aspect)
+    }
+    if spec.ends_with(".stl") || spec.ends_with(".STL") {
+        let data = std.sys.Fs.read(spec)?
+        let g = parse_stl(data.view_of())
+        if g.triangle_count() == 0 { fail SceneError { why: "STL file '$spec' has no triangles" } }
+        return wrap_model_studio(move g, "STL: $spec", aspect)
+    }
+    let text = std.sys.Fs.read_text(spec)?
+    parse_scene_json(text)?
+}
+
+fn apply_overrides(mut ls: LoadedScene, args: CliArgs) fails { SceneError } {
+    if args.has("width") { ls.config.width = args.u64_or("width", ls.config.width)? }
+    if args.has("height") { ls.config.height = args.u64_or("height", ls.config.height)? }
+    if ls.config.width < 16 { ls.config.width = 16 }
+    if ls.config.height < 16 { ls.config.height = 16 }
+    ls.camera.aspect = ls.config.width.to_f64() / ls.config.height.to_f64()
+
+    if args.has("ssaa") { ls.config.ssaa = args.u64_or("ssaa", 1)? }
+    if args.has("no-shadows") { ls.config.shadows = false }
+    if args.has("wireframe") { ls.config.wireframe_override = true }
+    if args.opt("tone") is .Some(tm) { ls.config.tone_mapping = parse_tone_mapping(tm) }
+    if args.has("exposure") { ls.config.exposure = args.f64_or("exposure", 1.0)? }
+
+    if args.has("yaw") || args.has("pitch") || args.has("zoom") {
+        let oc = OrbitControls.from_camera(ls.camera)
+        let yaw = args.f64_or("yaw", 0.0)? * DEG2RAD
+        let pitch = args.f64_or("pitch", 0.0)? * DEG2RAD
+        let zoom = args.f64_or("zoom", 1.0)?
+        oc.orbit(yaw, pitch)
+        if zoom > 0.0 { oc.zoom(1.0 / zoom) }
+        oc.apply_to(mut ls.camera)
+    }
+}
+
+fn write_image(path: str, ls: LoadedScene) -> RenderStats needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    if path.ends_with(".svg") {
+        let svg = render_svg(ls.scene, ls.camera, ls.config.width, ls.config.height, ls.config.tone_mapping, ls.config.exposure)
+        std.sys.Fs.write(path, std.bytes.of_str(svg))?
+        let st = ls.scene.stats()
+        return RenderStats {
+            width: ls.config.width
+            height: ls.config.height
+            triangles_submitted: st.triangles
+            triangles_culled: 0
+            triangles_drawn: st.triangles
+            shadow_triangles: 0
+            lines_drawn: 0
+            points_drawn: 0
+        }
+    }
+    let fb = render_scene(ls.scene, ls.camera, ls.config)
+    let data = if path.ends_with(".ppm") {
+        encode_ppm(fb.width, fb.height, fb.rgba.view_of())
+    } else {
+        encode_png(fb.width, fb.height, fb.rgba.view_of())
+    }
+    std.sys.Fs.write(path, data)?
+    fb.stats
+}
+
+fn pad4_num(n: u64) -> str {
+    let s = "$n"
+    if n < 10 { "000$s" }
+    else if n < 100 { "00$s" }
+    else if n < 1000 { "0$s" }
+    else { s }
+}
+
+fn help_text() -> str {
+    let demos = std.text.join(demo_names(), ", ")
+    "bthree v$VERSION — Blood ThreeJS (pure-Blood 3D PBR engine, zero network, multi-core)\n\nUsage:\n  bthree demo <name> [-o out.png|out.svg|out.ppm] [options]\n  bthree render <scene.json|model.obj|model.stl> [-o out.png|out.svg|out.ppm] [options]\n  bthree frames <scene.json|model.obj|demo:NAME> -o <dir> [--frames N] [--orbit DEG] [--duration SEC]\n  bthree export <scene.json|model.obj|demo:NAME> -o <out.gltf|out.obj>\n  bthree raycast <scene.json|demo:NAME> [--ndc X,Y | --origin X,Y,Z --dir X,Y,Z]\n  bthree inspect <scene.json|model.obj|model.stl|demo:NAME>\n  bthree bench [--demo NAME] [--width W] [--height H] [--frames N]\n\nDemos: $demos\n\nOptions:\n  --width W          Output width in pixels (default: 800)\n  --height H         Output height in pixels (default: 600)\n  --ssaa 1|2         Supersampling anti-aliasing (default: 1; 2 = 2x2 SSAA)\n  --time SEC         Animation time in seconds (default: 0)\n  --yaw DEG          Orbit camera yaw in degrees\n  --pitch DEG        Orbit camera pitch in degrees\n  --zoom FACTOR      Camera zoom factor (>1 zooms in)\n  --wireframe        Render scene meshes as wireframe\n  --no-shadows       Disable directional shadow map pass\n  --tone MODE        Tone mapping: aces | reinhard | linear | none (default: aces)\n  --exposure VAL     Tone-mapping exposure multiplier (default: 1.0)\n  --ansi             Print 24-bit truecolor terminal preview\n"
+}
+
+fn run_cli(raw: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, SceneError } {
+    let args = parse_cli(raw.view_of())?
+    if args.has("version") {
+        std.sys.Stdio.write_out("bthree $VERSION\n")?
+        return 0
+    }
+    if args.has("help") || args.pos.len() == 0 {
+        std.sys.Stdio.write_out(help_text())?
+        return 0
+    }
+    let cmd = args.pos[0]
+
+    if cmd == "demo" || cmd == "render" {
+        if args.pos.len() < 2 {
+            fail SceneError { why: "$cmd needs a ${if cmd == "demo" { "demo name" } else { "scene.json path" }}" }
+        }
+        let target = args.pos[1]
+        let t_sec = args.f64_or("time", 0.0)?
+        let w_init = args.u64_or("width", 800)?
+        let h_init = args.u64_or("height", 600)?
+        let aspect = w_init.to_f64() / (if h_init == 0 { 1u64 } else { h_init }).to_f64()
+        let ls = if cmd == "demo" {
+            build_demo(target, aspect, t_sec)?
+        } else {
+            load_source(target, aspect, t_sec)?
+        }
+        apply_overrides(mut ls, args)?
+
+        let t0 = std.time.wall_ns()
+        if args.has("ansi") {
+            let fb = render_scene(ls.scene, ls.camera, ls.config)
+            let dt_ms = (std.time.wall_ns() - t0).to_f64() / 1.0e6
+            if args.out_path() is .Some(outp) {
+                let data = if outp.ends_with(".ppm") { encode_ppm(fb.width, fb.height, fb.rgba.view_of()) } else { encode_png(fb.width, fb.height, fb.rgba.view_of()) }
+                std.sys.Fs.write(outp, data)?
+            }
+            std.sys.Stdio.write_out(render_ansi(fb, 72, 24))?
+            std.sys.Stdio.eprintln("bthree: ${ls.title} (${fb.width}x${fb.height}, ${fb.stats.triangles_drawn} tris, ${dt_ms} ms)")
+            return 0
+        }
+        let .Some(outp) = args.out_path() else {
+            fail SceneError { why: "specify -o <file.png|file.svg|file.ppm> or --ansi" }
+        }
+        let st = write_image(outp, ls)?
+        let dt_ms = (std.time.wall_ns() - t0).to_f64() / 1.0e6
+        std.sys.Stdio.write_out("rendered $outp (${st.width}x${st.height}, tris=${st.triangles_drawn}/${st.triangles_submitted}, shadow_tris=${st.shadow_triangles}, ms=$dt_ms)\n")?
+        return 0
+    }
+
+    if cmd == "frames" {
+        if args.pos.len() < 2 { fail SceneError { why: "frames needs <scene.json|demo:NAME>" } }
+        let spec = args.pos[1]
+        let .Some(out_dir) = args.out_path() else { fail SceneError { why: "frames needs -o <output_dir>" } }
+        let count = args.u64_or("frames", 24)?
+        if count == 0 { fail SceneError { why: "--frames must be >= 1" } }
+        let orbit_deg = args.f64_or("orbit", 360.0)?
+        let duration = args.f64_or("duration", 4.0)?
+        let prefix = args.opt("prefix") ?? "frame_"
+        let w = args.u64_or("width", 640)?
+        let h = args.u64_or("height", 480)?
+        let aspect = w.to_f64() / (if h == 0 { 1u64 } else { h }).to_f64()
+
+        std.sys.Fs.make_dir_all(out_dir)?
+        let t0 = std.time.wall_ns()
+        for fi in 0u64..count {
+            let frac = fi.to_f64() / count.to_f64()
+            let t_sec = frac * duration
+            let ls = load_source(spec, aspect, t_sec)?
+            apply_overrides(mut ls, args)?
+            ls.config.width = w
+            ls.config.height = h
+            ls.camera.aspect = aspect
+            let oc = OrbitControls.from_camera(ls.camera)
+            oc.orbit(frac * orbit_deg * DEG2RAD, 0.0)
+            oc.apply_to(mut ls.camera)
+            let fname = "$prefix${pad4_num(fi)}.png"
+            let fpath = std.path.join(out_dir, fname)
+            let _ = write_image(fpath, ls)?
+        }
+        let dt_ms = (std.time.wall_ns() - t0).to_f64() / 1.0e6
+        std.sys.Stdio.write_out("rendered $count frames (${w}x${h}) to $out_dir in $dt_ms ms\n")?
+        return 0
+    }
+
+    if cmd == "export" {
+        if args.pos.len() < 2 { fail SceneError { why: "export needs <scene.json|demo:NAME>" } }
+        let spec = args.pos[1]
+        let .Some(outp) = args.out_path() else { fail SceneError { why: "export needs -o <file.gltf|file.obj>" } }
+        let t_sec = args.f64_or("time", 0.0)?
+        let ls = load_source(spec, 4.0 / 3.0, t_sec)?
+        if outp.ends_with(".obj") {
+            let merged = BufferGeometry.new()
+            for nid in 0u64..ls.scene.nodes.len() {
+                let obj = ls.scene.nodes[nid]
+                if !(obj.kind is .Mesh) || !ls.scene.is_effectively_visible(nid) { continue }
+                if obj.geometry is .Some(gid) {
+                    if gid < ls.scene.geometries.len() {
+                        let gcopy = ls.scene.geometries[gid].clone()
+                        gcopy.apply_mat4(obj.matrix_world)
+                        merged.merge(gcopy)
+                    }
+                }
+            }
+            let obj_txt = export_obj(merged, ls.title)
+            std.sys.Fs.write(outp, std.bytes.of_str(obj_txt))?
+            std.sys.Stdio.write_out("exported OBJ $outp (vertices=${merged.vertex_count()}, triangles=${merged.triangle_count()})\n")?
+        } else {
+            let gltf = export_gltf(ls.scene)
+            std.sys.Fs.write(outp, std.bytes.of_str(gltf))?
+            let st = ls.scene.stats()
+            std.sys.Stdio.write_out("exported glTF 2.0 $outp (meshes=${st.meshes}, vertices=${st.vertices}, triangles=${st.triangles})\n")?
+        }
+        return 0
+    }
+
+    if cmd == "raycast" {
+        if args.pos.len() < 2 { fail SceneError { why: "raycast needs <scene.json|demo:NAME>" } }
+        let spec = args.pos[1]
+        let t_sec = args.f64_or("time", 0.0)?
+        let ls = load_source(spec, 4.0 / 3.0, t_sec)?
+        apply_overrides(mut ls, args)?
+        let hits = if args.opt("origin") is .Some(os) {
+            let ov = parse_csv_f64(os)?
+            let ds = args.opt("dir") ?? "0,0,-1"
+            let dv = parse_csv_f64(ds)?
+            if ov.len() < 3 || dv.len() < 3 { fail SceneError { why: "--origin and --dir need X,Y,Z" } }
+            raycast_scene(ls.scene, Ray.new(Vec3.new(ov[0], ov[1], ov[2]), Vec3.new(dv[0], dv[1], dv[2])))
+        } else {
+            let ns = args.opt("ndc") ?? "0,0"
+            let nv = parse_csv_f64(ns)?
+            if nv.len() < 2 { fail SceneError { why: "--ndc needs X,Y in [-1,1]" } }
+            raycast_camera(ls.scene, ls.camera, nv[0], nv[1])
+        }
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"hits\":[")
+        for i in 0u64..hits.len() {
+            if i > 0 { b.push_byte(',') }
+            let h = hits[i]
+            b.push_str("{\"object\":\"${h.object_name}\",\"id\":${h.object_id},\"distance\":${h.distance},\"face\":${h.face_index},\"point\":[${h.point.x},${h.point.y},${h.point.z}],\"normal\":[${h.normal.x},${h.normal.y},${h.normal.z}],\"uv\":[${h.uv.x},${h.uv.y}]}")
+        }
+        b.push_str("]}\n")
+        std.sys.Stdio.write_out(b.view_of())?
+        return 0
+    }
+
+    if cmd == "inspect" {
+        if args.pos.len() < 2 { fail SceneError { why: "inspect needs <scene.json|demo:NAME>" } }
+        let spec = args.pos[1]
+        let t_sec = args.f64_or("time", 0.0)?
+        let ls = load_source(spec, 4.0 / 3.0, t_sec)?
+        let st = ls.scene.stats()
+        let out = std.bytes.Bytes.new()
+        out.push_str("Title: ${ls.title}\n")
+        out.push_str("Nodes: ${st.nodes} (meshes=${st.meshes}, lights=${st.lights}, geometries=${st.geometries}, materials=${st.materials}, textures=${st.textures})\n")
+        out.push_str("Geometry: ${st.vertices} vertices, ${st.triangles} triangles\n")
+        if !st.bounds.is_empty() {
+            let mn = st.bounds.min
+            let mx = st.bounds.max
+            out.push_str("Bounds: min=(${mn.x}, ${mn.y}, ${mn.z}) max=(${mx.x}, ${mx.y}, ${mx.z})\n")
+        }
+        out.push_str("Scene Graph:\n")
+        for i in 0u64..ls.scene.nodes.len() {
+            let o = ls.scene.nodes[i]
+            let kind_s = match o.kind {
+                .Group => "Group"
+                .Mesh => "Mesh"
+                .LineSegments => "LineSegments"
+                .Points => "Points"
+            }
+            let par_s = if o.parent == NO_PARENT { "root" } else { "parent=${o.parent}" }
+            out.push_str("  [${o.id}] ${o.name} ($kind_s, $par_s, pos=(${o.position.x}, ${o.position.y}, ${o.position.z}))\n")
+        }
+        std.sys.Stdio.write_out(out.view_of())?
+        return 0
+    }
+
+    if cmd == "bench" {
+        let dname = args.opt("demo") ?? "torusknot"
+        let w = args.u64_or("width", 640)?
+        let h = args.u64_or("height", 480)?
+        let frames = args.u64_or("frames", 10)?
+        if frames == 0 { fail SceneError { why: "--frames must be >= 1" } }
+        let aspect = w.to_f64() / h.to_f64()
+        let ls = build_demo(dname, aspect, 0.0)?
+        ls.config.width = w
+        ls.config.height = h
+        let t0 = std.time.wall_ns()
+        let total_tris: u64 = 0
+        let oc = OrbitControls.from_camera(ls.camera)
+        for fi in 0u64..frames {
+            oc.orbit(0.08, 0.0)
+            oc.apply_to(mut ls.camera)
+            let fb = render_scene(ls.scene, ls.camera, ls.config)
+            total_tris += fb.stats.triangles_drawn
+        }
+        let elapsed_ms = (std.time.wall_ns() - t0).to_f64() / 1.0e6
+        let per_frame = elapsed_ms / frames.to_f64()
+        let fps = if elapsed_ms > 0.0 { frames.to_f64() * 1000.0 / elapsed_ms } else { 0.0 }
+        let workers = std.tasks.Tasks.width()
+        std.sys.Stdio.write_out("bthree bench: demo=$dname ${w}x${h} frames=$frames workers=$workers total_ms=$elapsed_ms ms_per_frame=$per_frame fps=$fps drawn_tris=$total_tris\n")?
+        return 0
+    }
+
+    fail SceneError { why: "unknown command '$cmd' (run `bthree --help`)" }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    provide { std.tasks.PoolTasks } {
+        try {
+            run_cli(args)?
+        } catch {
+            SceneError { why } => {
+                std.sys.Stdio.eprintln("bthree: $why")
+                2
+            }
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("bthree: cannot read or write '$path'")
+                1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("bthree: malformed UTF-8 input")
+                1
+            }
+        }
+    }
+}

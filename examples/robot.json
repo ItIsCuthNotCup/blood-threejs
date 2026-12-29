@@ -1,0 +1,115 @@
+{
+  "title": "Blood ThreeJS — Articulated Studio Robot (Object3D Hierarchy)",
+  "renderer": {
+    "width": 800,
+    "height": 600,
+    "ssaa": 1,
+    "shadows": true,
+    "toneMapping": "aces",
+    "exposure": 1.05
+  },
+  "background": {
+    "top": "#090d16",
+    "horizon": "#1b2436",
+    "bottom": "#080a0f"
+  },
+  "fog": {
+    "type": "exp2",
+    "color": "#111827",
+    "density": 0.028
+  },
+  "camera": {
+    "type": "perspective",
+    "fov": 44,
+    "position": [3.2, 2.5, 6.2],
+    "target": [0.0, 0.7, 0.0]
+  },
+  "textures": [
+    { "name": "floor_grid", "type": "checker", "size": 256, "cells": 10, "color1": "#293244", "color2": "#161b26", "repeat": [2.5, 2.5] }
+  ],
+  "materials": [
+    { "name": "floor", "type": "standard", "color": "#ffffff", "map": "floor_grid", "metalness": 0.1, "roughness": 0.6 },
+    { "name": "armor", "type": "standard", "color": "#dc2626", "metalness": 0.55, "roughness": 0.24 },
+    { "name": "titanium", "type": "standard", "color": "#cbd5e1", "metalness": 0.88, "roughness": 0.22 },
+    { "name": "joint", "type": "standard", "color": "#334155", "metalness": 0.75, "roughness": 0.35 },
+    { "name": "visor", "type": "standard", "color": "#38bdf8", "emissive": "#0ea5e9", "emissiveIntensity": 1.2, "metalness": 0.2, "roughness": 0.1 }
+  ],
+  "lights": [
+    { "type": "hemisphere", "color": "#dbeafe", "groundColor": "#1e293b", "intensity": 0.52 },
+    { "type": "directional", "color": "#fff7ed", "intensity": 2.3, "position": [5.5, 9.0, 5.5], "target": [0, 0.5, 0], "castShadow": true, "shadowSize": 5.5, "shadowRes": 512 },
+    { "type": "point", "color": "#38bdf8", "intensity": 1.5, "position": [-3.5, 2.2, 2.5], "distance": 14 }
+  ],
+  "objects": [
+    {
+      "name": "studio_floor",
+      "geometry": { "type": "plane", "width": 20, "height": 20 },
+      "material": "floor",
+      "position": [0, -1.0, 0],
+      "rotationDeg": [-90, 0, 0],
+      "castShadow": false
+    },
+    {
+      "name": "robot_root",
+      "type": "group",
+      "position": [0, 0.4, 0],
+      "rotationDeg": [0, -18, 0],
+      "children": [
+        {
+          "name": "torso",
+          "geometry": { "type": "box", "width": 1.35, "height": 1.55, "depth": 0.85 },
+          "material": "armor",
+          "position": [0, 0.4, 0]
+        },
+        {
+          "name": "chest_core",
+          "geometry": { "type": "torus", "radius": 0.28, "tube": 0.07 },
+          "material": "visor",
+          "position": [0, 0.55, 0.44]
+        },
+        {
+          "name": "head_group",
+          "type": "group",
+          "position": [0, 1.52, 0],
+          "rotationDeg": [6, 15, 0],
+          "children": [
+            { "name": "head", "geometry": { "type": "box", "width": 0.85, "height": 0.72, "depth": 0.78 }, "material": "titanium" },
+            { "name": "visor", "geometry": { "type": "box", "width": 0.66, "height": 0.2, "depth": 0.08 }, "material": "visor", "position": [0, 0.05, 0.39] },
+            { "name": "antenna", "geometry": { "type": "cone", "radius": 0.08, "height": 0.38 }, "material": "armor", "position": [0, 0.54, 0] }
+          ]
+        },
+        {
+          "name": "left_arm",
+          "type": "group",
+          "position": [-0.95, 0.92, 0],
+          "rotationDeg": [-28, 0, 14],
+          "children": [
+            { "name": "left_shoulder", "geometry": { "type": "sphere", "radius": 0.24 }, "material": "joint" },
+            { "name": "left_forearm", "geometry": { "type": "cylinder", "radiusTop": 0.16, "radiusBottom": 0.14, "height": 1.1 }, "material": "titanium", "position": [0, -0.58, 0] }
+          ]
+        },
+        {
+          "name": "right_arm",
+          "type": "group",
+          "position": [0.95, 0.92, 0],
+          "rotationDeg": [22, 0, -16],
+          "children": [
+            { "name": "right_shoulder", "geometry": { "type": "sphere", "radius": 0.24 }, "material": "joint" },
+            { "name": "right_forearm", "geometry": { "type": "cylinder", "radiusTop": 0.16, "radiusBottom": 0.14, "height": 1.1 }, "material": "titanium", "position": [0, -0.58, 0] }
+          ]
+        },
+        {
+          "name": "left_leg",
+          "geometry": { "type": "cylinder", "radiusTop": 0.2, "radiusBottom": 0.24, "height": 1.05 },
+          "material": "joint",
+          "position": [-0.38, -0.88, 0]
+        },
+        {
+          "name": "right_leg",
+          "geometry": { "type": "cylinder", "radiusTop": 0.2, "radiusBottom": 0.24, "height": 1.05 },
+          "material": "joint",
+          "position": [0.38, -0.88, 0]
+        }
+      ]
+    }
+  ]
+}
